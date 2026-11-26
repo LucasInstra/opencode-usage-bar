@@ -7,7 +7,7 @@
 [![opencode](https://img.shields.io/badge/opencode-v2-0f766e)](https://opencode.ai/v2/docs/)
 
 ```
-~/GitLab/in.pulse-analytics  git:feature/remote-exam-retention  86%        297.0K (30%)  (+0 -0)  $0.18
+~/projects/acme-web-app  git:feature/add-search-filters  86%        297.0K (30%)  (+0 -0)  $0.18
 ```
 
 </div>
@@ -22,7 +22,7 @@ The "how much of my plan did I burn?" number lives on the website, and the defau
 |---|---|---|
 | Left | Folder | session directory, `~` for the home dir |
 | Left | Git branch | VCS info for the session location |
-| Left | **Plan usage %** | official Go API `GET /zen/go/v1/usage` (the bar shows the monthly window) |
+| Left | **Plan usage %** | Go plans: official API `GET /zen/go/v1/usage` (monthly window). Claude models via `claude-agent`: the subscription rate limit carried by the response (5h and 7d windows) |
 | Right | Context | last assistant message tokens ÷ model context limit |
 | Right | Git diff | `(+additions -deletions)`; click toggles working tree vs whole feature (merge-base → worktree). Computed via `git` directly (the host API forces `core.autocrlf=false`, which inflates counts on CRLF worktrees) |
 | Right | Session cost | summed across the session family (session + subagents) |
@@ -32,17 +32,33 @@ The "how much of my plan did I burn?" number lives on the website, and the defau
 - The site **rounds** while the API **truncates**; `percentBias: 1` compensates so the bar matches the site.
 - The bar hides the native `folder:branch` text some hosts still render inside the footer.
 
+## Claude subscription (`claude-agent`)
+
+When the session's model comes from the **Claude Agent** provider, the percentage stops being the Go plan and becomes your Claude subscription usage. No key is needed: the rate limit arrives with every response and OpenCode stores it in the message as `native.rateLimit`.
+
+- `unifiedWindows.five_hour` and `unifiedWindows.seven_day`, each with `utilization` (0 to 1) and `resetsAt`
+- The bar shows the **fuller** of the two windows, plus the reset countdown when `show.reset` is on
+- Click the percentage to see both windows, their resets and the age of the snapshot
+- `percentBias` is not applied here: it compensates only the Go rounding
+
+The value is a snapshot of the last Claude Agent response, not a poll. If you stop sending messages it stops moving until the next one. Session cost stays `0` because the subscription covers those requests, and there is no monthly dollar cap: Claude Pro limits are the 5h and 7d windows.
+
+Run `/claude-usage` for a dialog with both windows and the current session's context and token use.
+
+Set `source: "local"` to opt out and keep the local estimate instead.
+
 ## Quick start
 
-OpenCode V2, tested on `2.0.23` (Windows). There is no npm package: the plugin is installed as a local TUI plugin.
+Requires OpenCode V2 (developed on Windows). There is no npm package: the plugin is installed as a local TUI plugin, discovered from `~/.config/opencode/plugins/`.
 
 ```sh
 git clone https://github.com/LucasInstra/opencode-usage-bar.git ~/.config/opencode/plugins/opencode-usage-bar
 cd ~/.config/opencode/plugins/opencode-usage-bar
-npm install --no-save @opencode/plugin@2.0.23   # match your opencode version; resolves the import in index.ts
+opencode --version                                     # e.g. v2.4.2
+npm install --no-save @opencode/plugin@2.4.2           # use the version printed above; resolves the import in index.ts
 ```
 
-Restart OpenCode (TUI plugins load at start).
+Re-run the `npm install` line after upgrading OpenCode so the two versions stay aligned. Restart OpenCode (TUI plugins load at start).
 
 To avoid duplicating context/cost with the default footer, disable it in `~/.config/opencode/cli.json`, keeping everything else that is already there:
 
@@ -58,9 +74,9 @@ The official percentage needs a key. Resolution order:
 
 1. `USAGE_BAR_CONSOLE_KEY` environment variable (preferred)
 2. `console.key` file beside the plugin (one line; gitignored, never commit it)
-3. `~/.local/share/opencode/auth.json` → provider `opencode-go` — **automatic** on any machine signed in to the Go plan
+3. OpenCode's own `auth.json` (`$XDG_DATA_HOME/opencode/auth.json`, then `~/.local/share/opencode/auth.json`) → provider `opencode-go` (or `opencode`) — **automatic** on any machine signed in to the Go plan
 
-Without any of them the bar still works with the local estimate (`~NN%`).
+Without any of them the bar still works with the local estimate (`~NN%`). Claude Agent sessions need none of them.
 
 ## Model limits
 
@@ -73,24 +89,25 @@ bun run scripts/sync-limits.ts          # update tui.tsx from the docs
 bun run scripts/sync-limits.ts --check  # exit 1 when out of date (CI)
 ```
 
-The script matches docs labels to real model ids from the Go models endpoint, keeps entries for models no longer in the docs, and lists models with no published limit (their local estimate is unavailable).
+The script matches docs labels to real model ids from the Go models endpoint, keeps entries for models no longer in the docs, and lists models with no published limit (their local estimate is unavailable). A single model can also be overridden in `config.json` under `limits`, keyed by `provider/model` or by model id.
 
 ## Click to compact
 
 Click the folder or the branch label to cycle through shorter forms; each click goes one level deeper and wraps around:
 
 ```
-~/GitLab/in.pulse-analytics   →   in.pulse-analytics   →   ipa   →   pulse (alias)   →   back
-feature/remote-exam-retention →   feat/remote-exam-re… →   feat/rer  →   (hidden for main/master, optional)
+~/projects/acme-web-app     →   acme-web-app           →   awa        →   acme (alias)   →   back
+feature/add-search-filters  →   feat/add-search-fil…   →   feat/asf   →   (hidden for main/master, optional)
 ```
 
 - `alt+click` goes back one level; `shift+click` copies the full value (opt-in, OSC 52)
 - Hover highlights the clickable parts
 - Keyboard fallbacks for the same actions: `alt+p` (path) and `alt+g` (branch)
 - Levels that would render the exact same text are skipped, so every click changes something
+- The alias level only appears for folders listed in `compact.alias`, e.g. `{ "acme-web-app": "acme" }`
 - Tabs and windows stay in sync with `persist: "file"` (every instance watches the state file and rescans every 2s)
 
-Click the diff numbers to toggle scope: working tree (`(+239 -43)`) vs whole feature (`(+1234 -567 ≡`), where the feature counts from the merge-base with the default branch (origin/HEAD, else main/master/develop) to the working tree, including branch commits. Falls back to working scope outside git repos. Keyboard: `alt+d`.
+Click the diff numbers to toggle scope: working tree (`(+239 -43)`) vs whole feature (`(+1234 -567 ≡)`), where the feature counts from the merge-base with the default branch (origin/HEAD, else main/master/develop) to the working tree, including branch commits. Falls back to working scope outside git repos. Keyboard: `alt+d`.
 
 ## Organized session titles (recommended pairing)
 
@@ -102,29 +119,46 @@ The bar keeps the footer readable; session titles stay readable with a `[project
 }
 ```
 
-Result: `[in.pulse-analytics] Fix flaky test`. Optional overrides live in `~/.config/opencode/session-namer.json` (template, max length, delay).
+Result: `[acme-web-app] Fix flaky test`. Optional overrides live in `~/.config/opencode/session-namer.json` (template, max length, delay).
 
 ## Configuration (`config.json`)
+
+The "default" column is what the plugin uses when a key is missing or invalid. The `config.json` shipped in the repo overrides a few of them: `percentBias: 1`, `show.path`/`show.branch` on, `compact.persist: "file"` and `diff.marker: "="`.
 
 | key | values | default | what it does |
 |---|---|---|---|
 | `plan` | `go` \| `go_plus` | `go` | limit tables used by the local fallback |
 | `source` | `auto` \| `official` \| `console` \| `local` | `auto` | where the plan % comes from |
-| `percentBias` | number | `1` | added to the displayed % so it matches the site |
+| `consoleRange` | `24h` \| `7d` \| `30d` \| `all` | `30d` | range queried on the Console usage API (`source: console` fallback) |
+| `percentBias` | integer (-100 to 100) | `0` | added to the displayed Go % so it matches the site (`1` recommended) |
 | `refreshSeconds` | number (min 10) | `60` | how often the data refreshes |
-| `cycle` | `{ mode, day }` | billing, day 14 | local fallback cycle |
-| `show.*` | booleans | see file | `path`, `branch`, `plan`, `context`, `diff`, `cost`, `reset` |
+| `cycle` | `{ mode: billing \| calendar \| rolling, day: 1-28 }` | billing, day 14 | local fallback cycle |
+| `windows` | `[{ label, hours, share }]` | `30d`, 720h, share 1 | local fallback windows (`hours` is used by `rolling`, `share` scales the monthly limit) |
+| `limits` | `{ "provider/model" or "model": number }` | `{}` | per-model monthly limit override (US$) for the local fallback |
+| `show.*` | booleans | `path`/`branch` off, others on except `reset` | `path`, `branch`, `plan`, `context`, `diff`, `cost`, `reset` |
 | `compact.click` | `cycle` \| `toggle` \| `off` | `cycle` | click behavior |
-| `compact.alias` | `{ "folder": "nick" }` | `{}` | nickname per folder name (case-insensitive) |
-| `compact.initials` | `{ from, min }` | `last`, `3` | initials source and minimum length |
-| `compact.pathLevels` / `branchLevels` | arrays | see file | level order |
-| `compact.hideMainBranch` | boolean | `false` | hide `main`/`master` in the compacted branch |
+| `compact.alias` | `{ "folder": "nick" }` | `{}` | nickname per folder name or full path (case-insensitive) |
+| `compact.initials` | `{ from: last \| lastTwo \| whole, min: 1-8 }` | `last`, `3` | initials source and minimum length for one-word names |
+| `compact.pathLevels` | `full`, `short`, `initials`, `alias` | all four | path level order |
+| `compact.branchLevels` | `full`, `short`, `initials`, `hidden` | `full`, `short`, `initials` | branch level order (`hidden` needs `hideMainBranch`) |
+| `compact.hideMainBranch` | boolean | `false` | allow hiding `main`/`master` in the compacted branch |
 | `compact.hover` | boolean | `true` | brighten on hover |
 | `compact.copy` | boolean | `false` | shift+click copies (OSC 52) |
 | `compact.persist` | `session` \| `file` \| `off` | `session` | remember levels; `file` writes `compact-state.json` and syncs tabs/windows |
-| `compact.keybinds` | `{ path, branch, diff }` \| `null` | `alt+p` / `alt+g` / `alt+d` | keyboard fallbacks (diff toggles working/feature) |
+| `compact.keybinds` | `{ path, branch, diff }`, each a key or `null` | `alt+p` / `alt+g` / `alt+d` | keyboard fallbacks (diff toggles working/feature) |
 | `diff.defaultScope` | `working` \| `feature` | `working` | initial diff scope per folder |
-| `diff.marker` | string | `≡` | suffix shown in feature scope (empty disables) |
+| `diff.marker` | string (up to 3 chars) | `≡` | suffix shown in feature scope (empty disables) |
+
+## Claude usage CLI (`scripts/claude-usage.js`)
+
+A read-only command line helper that prints the newest Claude subscription snapshot stored in OpenCode's local database (`native.rateLimit.unifiedWindows` of the last `claude-agent` response). No network and no credentials. Needs Bun (`bun:sqlite`); output messages are in Portuguese.
+
+```sh
+bun scripts/claude-usage.js          # 5h / 7d percentages, resets and snapshot age
+bun scripts/claude-usage.js --json   # raw snapshot
+```
+
+The database defaults to `~/.local/share/opencode/opencode.db`; set `OPENCODE_DB` to point elsewhere.
 
 ## How it works
 
@@ -145,11 +179,11 @@ Deep history, decisions and validation notes live in [HANDOFF.md](HANDOFF.md).
 Edit `tui.tsx`/`config.json`, then restart the TUI. Syntax check without running OpenCode:
 
 ```sh
-bun build tui.tsx --outfile /tmp/usage-bar.js --external solid-js --external "@opentui/solid" --external "@opencode/plugin/tui"
+bun build tui.tsx --target bun --outfile /tmp/usage-bar.js --external solid-js --external "@opentui/solid" --external "@opencode/plugin/tui"
 ```
 
-Cost logic has tests (they extract the real pricing helpers from `tui.tsx`):
+Tests extract the real helpers from `tui.tsx` (cost pricing and the Claude rate limit reader):
 
 ```sh
-node --test test/cost.test.mjs
+node --test test/cost.test.mjs test/claude-usage.test.mjs
 ```
