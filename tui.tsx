@@ -4,12 +4,12 @@
 //   direita:  contexto (tokens + %) · diff git · $ sessão   [append]
 // Tudo em cinza, usando tokens do tema.
 import { Plugin } from "@opencode/plugin/tui"
-import { createEffect, createMemo, createSignal, ErrorBoundary, onCleanup } from "solid-js"
+import { createEffect, createMemo, createSignal, ErrorBoundary, onCleanup, Show } from "solid-js"
 import { execFile } from "node:child_process"
 import { readFileSync, watch, writeFileSync } from "node:fs"
 import { homedir } from "node:os"
 import { join } from "node:path"
-
+import { ClaudeUsageOverlay, claudeUsageState, closeClaudeUsage, openClaudeUsage } from "./claude-usage-panel"
 // ---------------------------------------------------------------- limit tables
 // Monthly limits (US$) per model, used only by the local estimate (console/local).
 // Mirrors https://opencode.ai/docs/go; refresh with scripts/sync-limits.ts.
@@ -708,6 +708,51 @@ async function fetchOfficialUsage(): Promise<{ ok: true; usage: OfficialUsage } 
   return { ok: true, usage: { percent: monthly.percent, resetsAt: Number.isFinite(parsed) ? parsed : null } }
 }
 
+// uso da assinatura Claude (provider claude-agent). O stream do Claude Code
+// devolve o rate limit unificado e o host grava em message.native.rateLimit:
+//   unifiedWindows.five_hour / seven_day -> { utilization (0..1), resetsAt (s), status }
+// É snapshot da resposta mais recente, não polling.
+type ClaudeWindow = { name: string; percent: number; resetsAt: number | null; status: string | null }
+type ClaudeUsage = { percent: number; resetsAt: number | null; window: string; observedAt: number; windows: ClaudeWindow[] }
+
+function claudeUsageFromMessages(msgs: any[]) {
+  let latest = null
+  let latestAt = -1
+  for (const msg of msgs ?? []) {
+    const rl = msg?.native?.rateLimit
+    if (!rl || !rl.unifiedWindows) continue
+    const t = msg?.time
+    const at = typeof t === "number" ? t : Number(t?.created ?? 0)
+    if (at >= latestAt) {
+      latestAt = at
+      latest = { rl, at }
+    }
+  }
+  if (!latest) return null
+
+  const windows = []
+  for (const name of ["five_hour", "seven_day"]) {
+    const w = latest.rl.unifiedWindows?.[name]
+    if (!w || typeof w.utilization !== "number" || !Number.isFinite(w.utilization)) continue
+    windows.push({
+      name,
+      percent: Math.round(w.utilization * 100),
+      resetsAt: Number.isFinite(w.resetsAt) ? w.resetsAt * 1000 : null,
+      status: typeof w.status === "string" ? w.status : null,
+    })
+  }
+  if (windows.length === 0) return null
+
+  const top = windows.reduce((a, b) => (b.percent > a.percent ? b : a))
+  return { percent: top.percent, resetsAt: top.resetsAt, window: top.name, observedAt: latest.at, windows }
+}
+
+function claudeWindowLabel(name: string): string {
+  if (name === "five_hour") return "5h"
+  if (name === "seven_day") return "7d"
+  return name
+}
+
 // custo do modelo via API do Console (fallback account-wide)
 async function consoleModelCost(m: any): Promise<number | null> {
   if (!getConsoleKey()) return null
@@ -847,6 +892,7 @@ function UsageBar(props: { context: any; sessionID: string; part: "plan" | "rest
 
   const [official, setOfficial] = createSignal<OfficialUsage | null>(null)
   const [officialError, setOfficialError] = createSignal<{ failure: OfficialFailure; at: number } | null>(null)
+  const [claude, setClaude] = createSignal<ClaudeUsage | null>(null)
   const [lastGood, setLastGood] = createSignal<{ percent: number; at: number } | null>(null)
   const [meters, setMeters] = createSignal<any[]>([])
   const [diff, setDiff] = createSignal<{ add: number; del: number } | null>(null)
@@ -981,6 +1027,12 @@ function UsageBar(props: { context: any; sessionID: string; part: "plan" | "rest
         return { id, msgs: [] }
       }
     })
+  }
+
+  function allMessages(): any[] {
+    const out: any[] = []
+    for (const { msgs } of familyLists()) out.push(...msgs)
+    return out
   }
 
   // Varre as mensagens visíveis e devolve o custo já precificado passo a passo,
@@ -1204,32 +1256,46 @@ function UsageBar(props: { context: any; sessionID: string; part: "plan" | "rest
       }
 
       if (part === "plan" && CONFIG.show.plan) {
-        let officialOk = false
-        // O % oficial é do plano inteiro: busca sempre, mesmo sem modelo selecionado.
-        if (CONFIG.source === "official" || CONFIG.source === "auto") {
-          const r = await fetchOfficialUsage()
-          if (gen !== generation) return
-          if (r.ok) {
-            officialOk = true
-            setOfficial(r.usage)
-            setOfficialError(null)
-            setLastGood({ percent: r.usage.percent, at: Date.now() })
-            setMeters([])
-          } else {
-            setOfficial(null)
-            setOfficialError({ failure: { reason: r.reason, status: r.status, noKey: r.noKey }, at: Date.now() })
-          }
-        } else {
+        // O provedor decide a fonte: claude-agent usa o rate limit da assinatura
+        // gravado na própria resposta; todo o resto segue o fluxo da Go.
+        const msgs = allMessages()
+        const lastAssist = [...msgs].reverse().find((x: any) => x?.type === "assistant")
+        const isClaude = (m?.providerID ?? lastAssist?.model?.providerID) === "claude-agent"
+        if (isClaude && CONFIG.source !== "local") {
           setOfficial(null)
           setOfficialError(null)
-        }
-
-        const fallbackAllowed = !officialOk && CONFIG.source !== "official"
-        if (fallbackAllowed && m) {
-          const results = await Promise.all(CONFIG.windows.map((w) => fetchWindow(m, w, nowMs)))
-          if (gen === generation) setMeters(results.filter((r) => r !== null))
-        } else if (fallbackAllowed && gen === generation) {
           setMeters([])
+          const usage = claudeUsageFromMessages(msgs)
+          if (gen === generation) setClaude(usage)
+        } else {
+          setClaude(null)
+          let officialOk = false
+          // O % oficial é do plano inteiro: busca sempre, mesmo sem modelo selecionado.
+          if (CONFIG.source === "official" || CONFIG.source === "auto") {
+            const r = await fetchOfficialUsage()
+            if (gen !== generation) return
+            if (r.ok) {
+              officialOk = true
+              setOfficial(r.usage)
+              setOfficialError(null)
+              setLastGood({ percent: r.usage.percent, at: Date.now() })
+              setMeters([])
+            } else {
+              setOfficial(null)
+              setOfficialError({ failure: { reason: r.reason, status: r.status, noKey: r.noKey }, at: Date.now() })
+            }
+          } else {
+            setOfficial(null)
+            setOfficialError(null)
+          }
+
+          const fallbackAllowed = !officialOk && CONFIG.source !== "official"
+          if (fallbackAllowed && m) {
+            const results = await Promise.all(CONFIG.windows.map((w) => fetchWindow(m, w, nowMs)))
+            if (gen === generation) setMeters(results.filter((r) => r !== null))
+          } else if (fallbackAllowed && gen === generation) {
+            setMeters([])
+          }
         }
       }
     } finally {
@@ -1316,6 +1382,8 @@ function UsageBar(props: { context: any; sessionID: string; part: "plan" | "rest
 
   const planText = createMemo(() => {
     if (!CONFIG.show.plan) return null
+    const c = claude()
+    if (c) return `${c.percent}%`
     const o = official()
     if (o) return `${Math.max(0, o.percent + (CONFIG.percentBias || 0))}%`
     if (planFailed()) return "!"
@@ -1326,9 +1394,11 @@ function UsageBar(props: { context: any; sessionID: string; part: "plan" | "rest
   })
 
   const resetText = createMemo(() => {
-    const o = official()
-    if (!CONFIG.show.reset || !o?.resetsAt) return null
-    return `\u21BB ${fmtDur(o.resetsAt! - now())}`
+    if (!CONFIG.show.reset) return null
+    const c = claude()
+    const at = c?.resetsAt ?? official()?.resetsAt
+    if (!at) return null
+    return `\u21BB ${fmtDur(at - now())}`
   })
 
   function isLeftClick(e: any) {
@@ -1418,6 +1488,32 @@ function UsageBar(props: { context: any; sessionID: string; part: "plan" | "rest
     }
   }
 
+  // Click on the Claude subscription %: shows both windows and the snapshot age.
+  function clickClaudePlan(e: any) {
+    if (!isLeftClick(e)) return
+    e?.stopPropagation?.()
+    const c = claude()
+    if (!c) return
+    const lines = c.windows.map((w: any) => {
+      const reset = w.resetsAt ? `resets in ${fmtDur(w.resetsAt - now())}` : "no reset time"
+      const status = w.status ? `, ${w.status}` : ""
+      return `${claudeWindowLabel(w.name)}: ${w.percent}% (${reset}${status})`
+    })
+    lines.push("")
+    lines.push(
+      c.observedAt
+        ? `Snapshot from the last Claude Agent response (${new Date(c.observedAt).toLocaleTimeString()}).`
+        : "Snapshot from the last Claude Agent response.",
+    )
+    lines.push("Claude Pro has 5h and 7d windows, no monthly dollar cap.")
+    const message = lines.join("\n")
+    try {
+      void ctx.ui.dialog.alert({ title: "usage-bar: Claude plan usage", message })
+    } catch {
+      ctx.ui.toast.show({ message, variant: "info" })
+    }
+  }
+
   const contextText = createMemo(() => {
     if (!CONFIG.show.context || !context()) return null
     const c = context()!
@@ -1446,6 +1542,23 @@ function UsageBar(props: { context: any; sessionID: string; part: "plan" | "rest
     CONFIG.compact.hover && hover() === kind ? bright : muted
 
   if (part === "plan") {
+    // `/claude-usage`: registered here, not in setup, so the command carries the
+    // footer's session id for the context/token line. The layer lives as long as
+    // this footer component.
+    ctx.keymap.layer(() => ({
+      mode: "global",
+      commands: [
+        {
+          id: "usage-bar.claude-usage",
+          title: "usage-bar: uso do plano Claude",
+          group: "usage-bar",
+          palette: true,
+          slash: { name: "claude-usage" },
+          run: () => openClaudeUsage(ctx, props.sessionID),
+        },
+      ],
+    }))
+
     return (
       <ErrorBoundary fallback={<text fg={muted} />}>
         <box flexDirection="row">
@@ -1477,6 +1590,14 @@ function UsageBar(props: { context: any; sessionID: string; part: "plan" | "rest
                 onMouseUp={clickPlanError}
               >
                 <text fg={hover() === "plan" && CONFIG.compact.hover ? bright : danger}>{planText()}</text>
+              </box>
+            ) : claude() ? (
+              <box
+                onMouseOver={() => CONFIG.compact.hover && setHover("plan")}
+                onMouseOut={() => hover() === "plan" && setHover(null)}
+                onMouseUp={clickClaudePlan}
+              >
+                <text fg={hover() === "plan" && CONFIG.compact.hover ? bright : muted}>{planText()}</text>
               </box>
             ) : (
               <text fg={muted}>{planText()}</text>
@@ -1541,6 +1662,19 @@ export default Plugin.define({
     context.ui.slot({
       append: "prompt.footer",
       render: (props) => <UsageBar context={context} sessionID={props.sessionID} part="rest" />,
+    })
+
+    // `/claude-usage` overlay: lives in the `app` slot, like mini-session, so it
+    // floats over the session with a backdrop instead of taking the whole area.
+    context.ui.slot({
+      append: "app",
+      render: () => (
+        <Show when={claudeUsageState()}>
+          {(current) => (
+            <ClaudeUsageOverlay context={context} sessionID={current().sessionID} onClose={closeClaudeUsage} />
+          )}
+        </Show>
+      ),
     })
 
     // Fallback de teclado caso o clique não chegue no rodapé (compact.keybinds; null desliga).

@@ -43,9 +43,19 @@ When the session's model comes from the **Claude Agent** provider, the percentag
 
 The value is a snapshot of the last Claude Agent response, not a poll. If you stop sending messages it stops moving until the next one. Session cost stays `0` because the subscription covers those requests, and there is no monthly dollar cap: Claude Pro limits are the 5h and 7d windows.
 
-Run `/claude-usage` for a dialog with both windows and the current session's context and token use.
+Run `/claude-usage` for a floating popup with both windows and the current session's context and token use.
 
 Set `source: "local"` to opt out and keep the local estimate instead.
+
+## `/claude-usage`
+
+With a session open, run `/claude-usage` to open a small floating popup:
+
+- **Current session**: the 5-hour subscription window, with the reset time.
+- **Current week**: the 7-day window, with the reset time.
+- **Context**: the current session's context usage and total tokens.
+
+The limits come from the newest `claude-agent` response stored in OpenCode's local database (`native.rateLimit.unifiedWindows`); the popup reads the plan name from `~/.claude/.credentials.json` (only `subscriptionType`, never the token). No network call. The popup is a TUI overlay (app slot plus a dimmed backdrop), so it does not take over the session area. `x` or `esc` closes it.
 
 ## Quick start
 
@@ -162,7 +172,7 @@ The database defaults to `~/.local/share/opencode/opencode.db`; set `OPENCODE_DB
 
 ## How it works
 
-`index.ts` is a no-op server entry so OpenCode discovers the plugin (TUI plugins need one). `tui.tsx` is the whole UI: it claims `prepend`/`append` on the `prompt.footer` slot, fetches the official usage on a `refreshSeconds` interval, and reacts to session/model/folder changes.
+`index.ts` is a no-op server entry so OpenCode discovers the plugin (TUI plugins need one). `tui.tsx` is the footer UI: it claims `prepend`/`append` on the `prompt.footer` slot, fetches the official usage on a `refreshSeconds` interval, and reacts to session/model/folder changes. `claude-usage-panel.tsx` renders the `/claude-usage` overlay from the `app` slot.
 
 ### Session cost
 
