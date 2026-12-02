@@ -4,12 +4,12 @@
 //   direita:  contexto (tokens + %) · diff git · $ sessão   [append]
 // Tudo em cinza, usando tokens do tema.
 import { Plugin } from "@opencode/plugin/tui"
-import { createEffect, createMemo, createSignal, ErrorBoundary, onCleanup, Show } from "solid-js"
+import { createEffect, createMemo, createSignal, ErrorBoundary, onCleanup } from "solid-js"
 import { execFile } from "node:child_process"
 import { readFileSync, watch, writeFileSync } from "node:fs"
 import { homedir } from "node:os"
 import { join } from "node:path"
-import { ClaudeUsageOverlay, claudeUsageState, closeClaudeUsage, openClaudeUsage } from "./claude-usage-panel"
+import { openClaudeUsage } from "./claude-usage-panel"
 // ---------------------------------------------------------------- limit tables
 // Monthly limits (US$) per model, used only by the local estimate (console/local).
 // Mirrors https://opencode.ai/docs/go; refresh with scripts/sync-limits.ts.
@@ -879,6 +879,10 @@ async function gitDiffTotals(dir: string): Promise<{ add: number; del: number } 
 }
 
 // ---------------------------------------------------------------- component
+// Providers cujo custo nao faz sentido na barra: abliteration usa credito pre-pago.
+// Sessao claude-agent tem o custo trocado pelo uso do plano (5h/7d), nao escondido.
+const HIDDEN_COST_PROVIDERS = ["abliteration-ai"]
+
 function UsageBar(props: { context: any; sessionID: string; part: "plan" | "rest" }) {
   const ctx = props.context
   const theme = ctx.theme
@@ -888,7 +892,7 @@ function UsageBar(props: { context: any; sessionID: string; part: "plan" | "rest
   const muted = pick(theme, "text.muted", "#8f8f8f")
   const bright = pick(theme, "text.default", pick(theme, "text.primary", pick(theme, "text.normal", "#d0d0d0")))
   const danger = pick(theme, "error", "#f38b8b")
-  const [hover, setHover] = createSignal<"path" | "branch" | "diff" | "plan" | null>(null)
+  const [hover, setHover] = createSignal<"path" | "branch" | "diff" | "plan" | "cost" | null>(null)
 
   const [official, setOfficial] = createSignal<OfficialUsage | null>(null)
   const [officialError, setOfficialError] = createSignal<{ failure: OfficialFailure; at: number } | null>(null)
@@ -906,6 +910,7 @@ function UsageBar(props: { context: any; sessionID: string; part: "plan" | "rest
 
   const model = createMemo(() => ctx.ui.model.current() ?? ctx.data.session.get(props.sessionID)?.model ?? null)
   const session = createMemo(() => ctx.data.session.get(props.sessionID))
+  const providerID = createMemo(() => String(model()?.providerID ?? "").toLowerCase())
   const location = createMemo(() => session()?.location ?? ctx.location ?? null)
 
   const dirKey = createMemo(() => location()?.directory ?? "")
@@ -1248,6 +1253,12 @@ function UsageBar(props: { context: any; sessionID: string; part: "plan" | "rest
     const gen = generation
     try {
       if (part === "rest") {
+        // Uso do plano Claude também no slot do custo: o snapshot vem das mensagens,
+        // sem rede, então cabe no refresh do rodapé.
+        const msgs = allMessages()
+        const lastAssist = [...msgs].reverse().find((x: any) => x?.type === "assistant")
+        const isClaude = (m?.providerID ?? lastAssist?.model?.providerID) === "claude-agent"
+        if (gen === generation) setClaude(isClaude && CONFIG.source !== "local" ? claudeUsageFromMessages(msgs) : null)
         const d = await computeDiff()
         if (gen === generation) setDiff(d)
         // A janela do host não cobre a sessão? Busca mais histórico (com throttle)
@@ -1382,8 +1393,8 @@ function UsageBar(props: { context: any; sessionID: string; part: "plan" | "rest
 
   const planText = createMemo(() => {
     if (!CONFIG.show.plan) return null
-    const c = claude()
-    if (c) return `${c.percent}%`
+    // Sessao Claude: as janelas (5h/7d) ficam no slot do custo, a direita.
+    if (claude()) return null
     const o = official()
     if (o) return `${Math.max(0, o.percent + (CONFIG.percentBias || 0))}%`
     if (planFailed()) return "!"
@@ -1457,6 +1468,14 @@ function UsageBar(props: { context: any; sessionID: string; part: "plan" | "rest
     else toggleDiffScope(dir)
   }
 
+  // Click on the Claude windows in the cost slot: opens the `/claude-usage` dialog.
+  function clickClaudeUsage(e: any) {
+    if (!isLeftClick(e)) return
+    e?.stopPropagation?.()
+    if (!claudeSlotText()) return
+    openClaudeUsage(ctx, props.sessionID)
+  }
+
   // Click on "!": explains why the official % stopped updating.
   function clickPlanError(e: any) {
     if (!isLeftClick(e)) return
@@ -1488,32 +1507,6 @@ function UsageBar(props: { context: any; sessionID: string; part: "plan" | "rest
     }
   }
 
-  // Click on the Claude subscription %: shows both windows and the snapshot age.
-  function clickClaudePlan(e: any) {
-    if (!isLeftClick(e)) return
-    e?.stopPropagation?.()
-    const c = claude()
-    if (!c) return
-    const lines = c.windows.map((w: any) => {
-      const reset = w.resetsAt ? `resets in ${fmtDur(w.resetsAt - now())}` : "no reset time"
-      const status = w.status ? `, ${w.status}` : ""
-      return `${claudeWindowLabel(w.name)}: ${w.percent}% (${reset}${status})`
-    })
-    lines.push("")
-    lines.push(
-      c.observedAt
-        ? `Snapshot from the last Claude Agent response (${new Date(c.observedAt).toLocaleTimeString()}).`
-        : "Snapshot from the last Claude Agent response.",
-    )
-    lines.push("Claude Pro has 5h and 7d windows, no monthly dollar cap.")
-    const message = lines.join("\n")
-    try {
-      void ctx.ui.dialog.alert({ title: "usage-bar: Claude plan usage", message })
-    } catch {
-      ctx.ui.toast.show({ message, variant: "info" })
-    }
-  }
-
   const contextText = createMemo(() => {
     if (!CONFIG.show.context || !context()) return null
     const c = context()!
@@ -1527,8 +1520,20 @@ function UsageBar(props: { context: any; sessionID: string; part: "plan" | "rest
     return `(+${d.add} -${d.del}${marker})`
   })
 
+  // Sessao Claude: as janelas do plano ocupam o lugar do custo (`5h 74% · 7d 44%`).
+  const claudeSlotText = createMemo(() => {
+    const c = claude()
+    if (!c || c.windows.length === 0) return null
+    return c.windows.map((w: any) => `${claudeWindowLabel(w.name)} ${w.percent}%`).join(" · ")
+  })
+
   const costText = createMemo(() => {
     if (!CONFIG.show.cost) return null
+    // Assinatura Claude: sem preco por token, o slot mostra as janelas do plano.
+    const claudeText = claudeSlotText()
+    if (claudeText) return claudeText
+    // Credito pre-pago (abliteration): nenhum custo a mostrar.
+    if (HIDDEN_COST_PROVIDERS.includes(providerID())) return null
     // Valor real gravado pelo host; em sessões Go ele é 0 (o gateway reporta 0
     // porque a assinatura cobre a requisição — #58562), então exibimos a
     // estimativa pelo catálogo, marcada com "~". "+" = piso (cauda maior que o
@@ -1538,7 +1543,7 @@ function UsageBar(props: { context: any; sessionID: string; part: "plan" | "rest
     return `${c.estimated ? "~" : ""}${fmtCost(c.value)}${suffix}`
   })
 
-  const hot = (kind: "path" | "branch" | "diff") =>
+  const hot = (kind: "path" | "branch" | "diff" | "cost") =>
     CONFIG.compact.hover && hover() === kind ? bright : muted
 
   if (part === "plan") {
@@ -1591,14 +1596,6 @@ function UsageBar(props: { context: any; sessionID: string; part: "plan" | "rest
               >
                 <text fg={hover() === "plan" && CONFIG.compact.hover ? bright : danger}>{planText()}</text>
               </box>
-            ) : claude() ? (
-              <box
-                onMouseOver={() => CONFIG.compact.hover && setHover("plan")}
-                onMouseOut={() => hover() === "plan" && setHover(null)}
-                onMouseUp={clickClaudePlan}
-              >
-                <text fg={hover() === "plan" && CONFIG.compact.hover ? bright : muted}>{planText()}</text>
-              </box>
             ) : (
               <text fg={muted}>{planText()}</text>
             )
@@ -1625,7 +1622,19 @@ function UsageBar(props: { context: any; sessionID: string; part: "plan" | "rest
           </box>
         ) : null}
         {(contextText() || diffText()) && costText() ? <text fg={muted}>{"  "}</text> : null}
-        {costText() ? <text fg={muted}>{costText()}</text> : null}
+        {costText() ? (
+          claudeSlotText() ? (
+            <box
+              onMouseOver={() => CONFIG.compact.hover && setHover("cost")}
+              onMouseOut={() => hover() === "cost" && setHover(null)}
+              onMouseUp={clickClaudeUsage}
+            >
+              <text fg={hover() === "cost" && CONFIG.compact.hover ? bright : muted}>{costText()}</text>
+            </box>
+          ) : (
+            <text fg={muted}>{costText()}</text>
+          )
+        ) : null}
       </box>
     </ErrorBoundary>
   )
@@ -1664,18 +1673,7 @@ export default Plugin.define({
       render: (props) => <UsageBar context={context} sessionID={props.sessionID} part="rest" />,
     })
 
-    // `/claude-usage` overlay: lives in the `app` slot, like mini-session, so it
-    // floats over the session with a backdrop instead of taking the whole area.
-    context.ui.slot({
-      append: "app",
-      render: () => (
-        <Show when={claudeUsageState()}>
-          {(current) => (
-            <ClaudeUsageOverlay context={context} sessionID={current().sessionID} onClose={closeClaudeUsage} />
-          )}
-        </Show>
-      ),
-    })
+    // `/claude-usage` opens a native dialog (see claude-usage-panel.tsx).
 
     // Fallback de teclado caso o clique não chegue no rodapé (compact.keybinds; null desliga).
     const keys = CONFIG.compact.keybinds

@@ -22,10 +22,10 @@ The "how much of my plan did I burn?" number lives on the website, and the defau
 |---|---|---|
 | Left | Folder | session directory, `~` for the home dir |
 | Left | Git branch | VCS info for the session location |
-| Left | **Plan usage %** | Go plans: official API `GET /zen/go/v1/usage` (monthly window). Claude models via `claude-agent`: the subscription rate limit carried by the response (5h and 7d windows) |
+| Left | **Plan usage %** | Go plans: official API `GET /zen/go/v1/usage` (monthly window) |
 | Right | Context | last assistant message tokens ÷ model context limit |
 | Right | Git diff | `(+additions -deletions)`; click toggles working tree vs whole feature (merge-base → worktree). Computed via `git` directly (the host API forces `core.autocrlf=false`, which inflates counts on CRLF worktrees) |
-| Right | Session cost | summed across the session family (session + subagents) |
+| Right | Session cost | summed across the session family (session + subagents). Claude models via `claude-agent`: replaced by the subscription windows (`5h 74% · 7d 44%`) |
 
 - No key configured? The percentage falls back to a local estimate and is marked `~86%`.
 - If the official fetch fails while `source` is `auto` or `official`, the number is replaced by a red `!`. Click it for the reason (HTTP status, API error code/message), the credential in use, the last good value and when it was fetched, plus the local estimate.
@@ -34,28 +34,30 @@ The "how much of my plan did I burn?" number lives on the website, and the defau
 
 ## Claude subscription (`claude-agent`)
 
-When the session's model comes from the **Claude Agent** provider, the percentage stops being the Go plan and becomes your Claude subscription usage. No key is needed: the rate limit arrives with every response and OpenCode stores it in the message as `native.rateLimit`.
+When the session's model comes from the **Claude Agent** provider, the session cost is replaced by the subscription windows, read from the response itself. No key is needed: the rate limit arrives with every response and OpenCode stores it in the message as `native.rateLimit`.
 
 - `unifiedWindows.five_hour` and `unifiedWindows.seven_day`, each with `utilization` (0 to 1) and `resetsAt`
-- The bar shows the **fuller** of the two windows, plus the reset countdown when `show.reset` is on
-- Click the percentage to see both windows, their resets and the age of the snapshot
+- The right side of the bar shows both windows: `5h 74% · 7d 44%`
+- Clicking those percentages opens the `/claude-usage` dialog
+- The Go plan % on the left is hidden for these sessions, and `show.reset` switches to the Claude reset when on
 - `percentBias` is not applied here: it compensates only the Go rounding
 
 The value is a snapshot of the last Claude Agent response, not a poll. If you stop sending messages it stops moving until the next one. Session cost stays `0` because the subscription covers those requests, and there is no monthly dollar cap: Claude Pro limits are the 5h and 7d windows.
 
-Run `/claude-usage` for a floating popup with both windows and the current session's context and token use.
+Run `/claude-usage` for a dialog with both windows, their resets, and the current session's context and token use.
 
 Set `source: "local"` to opt out and keep the local estimate instead.
 
 ## `/claude-usage`
 
-With a session open, run `/claude-usage` to open a small floating popup:
+With a session open, run `/claude-usage` to open a centered dialog (the same presentation the built-in `/btw` answer uses):
 
-- **Current session**: the 5-hour subscription window, with the reset time.
-- **Current week**: the 7-day window, with the reset time.
-- **Context**: the current session's context usage and total tokens.
+- **5-hour limit**: the 5-hour subscription window.
+- **Weekly limit**: the 7-day window.
 
-The limits come from the newest `claude-agent` response stored in OpenCode's local database (`native.rateLimit.unifiedWindows`); the popup reads the plan name from `~/.claude/.credentials.json` (only `subscriptionType`, never the token). No network call. The popup is a TUI overlay (app slot plus a dimmed backdrop), so it does not take over the session area. `x` or `esc` closes it.
+Each window is three rows: a bold title, `Resets in 3h 34m` on the left with `89% left` on the right, and a thin full-width bar for the remaining allowance. The remaining time counts down every second while the dialog is open, and the bar follows it.
+
+The limits come from the newest `claude-agent` response stored in OpenCode's local database (`native.rateLimit.unifiedWindows`); the dialog reads the plan name from `~/.claude/.credentials.json` (only `subscriptionType`, never the token). No network call. Colors come from the active theme (`text.base`, `text.muted`, `text.feedback.*`, `hue.gray`, `background.raised.*`), with plain hex only as a fallback when a token is missing. The host owns the frame, backdrop and sizing (`ctx.ui.dialog.show` with `medium`); the plugin owns the header (plan name plus the `esc` hint), the body block (`background.raised.high`, bleeding to the frame edges) and the footer with the snapshot and the `copy usage` action on `c`. `x` or `esc` closes it.
 
 ## Quick start
 
