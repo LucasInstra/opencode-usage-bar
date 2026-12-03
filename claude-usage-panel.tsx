@@ -69,12 +69,6 @@ export function durationText(ms: number): string {
   return parts.join(" ")
 }
 
-export function fmtTokens(n: number): string {
-  if (n < 1000) return String(n)
-  if (n < 1_000_000) return `${(n / 1000).toFixed(1)}K`
-  return `${(n / 1_000_000).toFixed(1)}M`
-}
-
 function clip(text: string, max: number): string {
   const chars = Array.from(text)
   if (chars.length <= max) return text
@@ -125,10 +119,7 @@ export function footerText(data: any, now: number): string {
   const snapshot = data?.snapshot
   if (!snapshot) return "no claude-agent snapshot yet"
   if (snapshot.error) return `local database error: ${snapshot.error}`
-  const model = capitalize(snapshot.model ?? "model?")
-  const total = Number(data?.session?.totalTokens ?? 0)
-  const tokens = total > 0 ? ` · ${fmtTokens(total)} tokens` : ""
-  return `${model}${tokens} · ${ago(snapshot.time, now)} ago`
+  return `${capitalize(snapshot.model ?? "model?")} · ${ago(snapshot.time, now)} ago`
 }
 
 // Reset line shared by the popup body and the copied summary.
@@ -140,15 +131,16 @@ function resetText(w: any, now: number): string {
 }
 
 // Plain text for the footer "copy" action, mirroring the dialog contents.
-export function summaryText(data: any, now: number): string {
+export function summaryText(data: any, now: number, mode: UsageMode = "left"): string {
   const snapshot = data?.snapshot
   const windows = snapshot && !snapshot.error ? computeWindows(snapshot, now) : []
   const out: string[] = [data?.plan ? `Claude ${data.plan}` : "Claude"]
   for (const w of windows) {
     const used = Math.max(0, Math.min(100, Math.round(w.percent)))
+    const value = mode === "left" ? 100 - used : used
     const label = w.key === "five_hour" ? "5-hour limit" : w.key === "seven_day" ? "Weekly limit" : w.label
     const reset = resetText(w, now)
-    out.push(`${label}: ${100 - used}% left${reset ? ` · ${reset}` : ""}`)
+    out.push(`${label}: ${value}% ${mode}${reset ? ` · ${reset}` : ""}`)
   }
   const footer = footerText(data, now)
   if (footer) out.push(footer)
@@ -157,8 +149,15 @@ export function summaryText(data: any, now: number): string {
 
 // Builds the body lines of the popup. Pure: the mock in the validation uses it too.
 // Layout per window, after the reference: bold title, reset on the left with the
-// remaining percentage on the right, then a thin full-width bar.
-export function buildLines(data: any, now: number, width = CONTENT_WIDTH): Line[] {
+// percentage on the right, then a thin full-width bar.
+// mode "left" shows the remaining allowance and fills the bar with it; mode "used"
+// shows the consumed percentage and fills the bar with it.
+export type UsageMode = "left" | "used"
+
+// Module scope so the choice survives closing and reopening the dialog.
+const [usageMode, setUsageMode] = createSignal<UsageMode>("left")
+
+export function buildLines(data: any, now: number, width = CONTENT_WIDTH, mode: UsageMode = "left"): Line[] {
   const W = Math.max(MIN_WIDTH, Math.min(MAX_WIDTH, Math.round(width)))
   const lines: Line[] = []
 
@@ -167,9 +166,10 @@ export function buildLines(data: any, now: number, width = CONTENT_WIDTH): Line[
   for (const w of windows) {
     const used = Math.max(0, Math.min(100, Math.round(w.percent)))
     const remaining = 100 - used
+    const value = mode === "left" ? remaining : used
     const heading = w.key === "five_hour" ? "5-hour limit" : w.key === "seven_day" ? "Weekly limit" : w.label
     const reset = resetText(w, now)
-    const right = `${remaining}% left`
+    const right = `${value}% ${mode}`
     const resetWidth = Math.max(0, W - right.length - 1)
     const gap = Math.max(1, W - Math.min(reset.length, resetWidth) - right.length)
     lines.push([{ t: heading, role: "heading" }])
@@ -178,7 +178,7 @@ export function buildLines(data: any, now: number, width = CONTENT_WIDTH): Line[
       { t: " ".repeat(gap), role: "muted" },
       { t: right, role: pctRole(used) },
     ])
-    const b = bar(remaining, W)
+    const b = bar(value, W)
     lines.push([
       { t: b.filled, role: "fill" },
       { t: b.empty, role: "empty" },
@@ -190,56 +190,6 @@ export function buildLines(data: any, now: number, width = CONTENT_WIDTH): Line[
   }
 
   return lines.map((line) => fitLine(line, W))
-}
-
-function normKey(id: string | undefined) {
-  return (id ?? "").split("/").pop()!.toLowerCase()
-}
-
-function sameModel(ref: any, model: any): boolean {
-  if (!ref || !model) return false
-  if (ref.providerID !== model.providerID) return false
-  return ref.id === model.id || ref.id === model.modelID || normKey(ref.id) === normKey(model.id ?? model.modelID)
-}
-
-function sumTokens(t: any): number {
-  if (!t) return 0
-  return (t.input ?? 0) + (t.output ?? 0) + (t.reasoning ?? 0) + (t.cache?.read ?? 0) + (t.cache?.write ?? 0)
-}
-
-// Context window of the last assistant message plus the session total, read
-// from the host's cached session data.
-export function readSessionInfo(ctx: any, sessionID: string) {
-  let msgs: any[] = []
-  try {
-    msgs = ctx.data.session.message.list(sessionID) ?? []
-  } catch {
-    msgs = []
-  }
-  let last: any = null
-  for (const msg of msgs) if (msg?.type === "assistant" && msg?.tokens) last = msg
-
-  let contextTokens = 0
-  let contextPct: number | null = null
-  if (last) {
-    contextTokens = sumTokens(last.tokens)
-    try {
-      const session = ctx.data.session.get(sessionID)
-      const models = ctx.data.location.model.list(session?.location) ?? []
-      const info = models.find((x: any) => sameModel(last.model, x))
-      if (info?.limit?.context) contextPct = Math.round((contextTokens / info.limit.context) * 100)
-    } catch {
-      contextPct = null
-    }
-  }
-
-  let totalTokens = 0
-  try {
-    totalTokens = sumTokens(ctx.data.session.get(sessionID)?.tokens)
-  } catch {
-    totalTokens = 0
-  }
-  return { contextTokens, contextPct, totalTokens }
 }
 
 // Native TUI dialog (`ctx.ui.dialog.show`), the same presentation the built-in
@@ -268,10 +218,7 @@ export function ClaudeUsageDialog(props: { context: any; sessionID: string }) {
     fill: textBase,
     empty: grayStep(theme, 400) ?? "#474747",
   }
-  const read = () => ({
-    ...readClaudeUsage({ daily: false }),
-    session: readSessionInfo(ctx, props.sessionID),
-  })
+  const read = () => readClaudeUsage({ daily: false })
   const [data, setData] = createSignal(read())
   const [now, setNow] = createSignal(Date.now())
 
@@ -292,7 +239,7 @@ export function ClaudeUsageDialog(props: { context: any; sessionID: string }) {
 
   // Same clipboard path the built-in dialogs use (OSC 52), no external dependency.
   function copySummary(): void {
-    const text = summaryText(data(), Date.now())
+    const text = summaryText(data(), Date.now(), usageMode())
     try {
       process.stdout.write(`\u001b]52;c;${Buffer.from(text).toString("base64")}\u0007`)
     } catch {
@@ -303,17 +250,24 @@ export function ClaudeUsageDialog(props: { context: any; sessionID: string }) {
     copyTimer = setTimeout(() => setCopied(false), 2000)
   }
 
+  // Switch the percentage and the bar between the remaining allowance and the usage.
+  function toggleMode(): void {
+    setUsageMode(usageMode() === "left" ? "used" : "left")
+  }
+
   ctx.keymap.layer(() => ({
     mode: "global",
     commands: [
       { bind: "escape", run: () => ctx.ui.dialog.clear() },
       { bind: "c", run: () => copySummary() },
+      { bind: "m", run: () => toggleMode() },
     ],
   }))
 
-  const lines = createMemo(() => buildLines(data(), now(), CONTENT_WIDTH))
+  const lines = createMemo(() => buildLines(data(), now(), CONTENT_WIDTH, usageMode()))
   const title = createMemo(() => `Claude${data()?.plan ? ` ${data().plan}` : ""}`)
-  const footer = createMemo(() => clip(footerText(data(), now()), CONTENT_WIDTH - 2))
+  // Leave room for the two controls on the right of the footer.
+  const footer = createMemo(() => clip(footerText(data(), now()), CONTENT_WIDTH - 24))
   // Mirrors the built-in /btw dialog: the body block carries its own background and
   // bleeds to the frame edges, header/footer sit on the dialog surface, and the
   // footer holds the primary action with its key hint.
@@ -366,6 +320,10 @@ export function ClaudeUsageDialog(props: { context: any; sessionID: string }) {
       >
         <text fg={colors.muted}>{footer()}</text>
         <box flexGrow={1} />
+        <box onMouseUp={() => toggleMode()}>
+          <text fg={colors.heading}>{usageMode()}</text>
+        </box>
+        <text fg={colors.muted}> m   </text>
         <box onMouseUp={() => copySummary()}>
           <text fg={copied() ? success : colors.text}>{copied() ? "\u2713 copied" : "copy usage"}</text>
         </box>
