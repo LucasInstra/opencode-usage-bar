@@ -4,7 +4,7 @@
 //   direita:  contexto (tokens + %) · diff git · $ sessão   [append]
 // Tudo em cinza, usando tokens do tema.
 import { Plugin } from "@opencode/plugin/tui"
-import { createEffect, createMemo, createSignal, ErrorBoundary, onCleanup } from "solid-js"
+import { createEffect, createMemo, createSignal, ErrorBoundary, onCleanup, untrack } from "solid-js"
 import { execFile } from "node:child_process"
 import { readFileSync, watch, writeFileSync } from "node:fs"
 import { homedir } from "node:os"
@@ -1040,6 +1040,20 @@ function UsageBar(props: { context: any; sessionID: string; part: "plan" | "rest
     return out
   }
 
+  // Live host list for this session. The extra history above is refreshed at most
+  // once a minute, so the newest claude-agent snapshot may only be here.
+  function liveMessages(): any[] {
+    try {
+      return ctx.data.session.message.list(props.sessionID) ?? []
+    } catch {
+      return []
+    }
+  }
+
+  function claudeSnapshot(): ClaudeUsage | null {
+    return claudeUsageFromMessages([...allMessages(), ...liveMessages()])
+  }
+
   // Varre as mensagens visíveis e devolve o custo já precificado passo a passo,
   // os tokens vistos, o modelo mais antigo (pista do trecho escondido), o uso por
   // modelo (para ratear o resto) e se algum modelo ficou sem preço no catálogo.
@@ -1258,7 +1272,7 @@ function UsageBar(props: { context: any; sessionID: string; part: "plan" | "rest
         const msgs = allMessages()
         const lastAssist = [...msgs].reverse().find((x: any) => x?.type === "assistant")
         const isClaude = (m?.providerID ?? lastAssist?.model?.providerID) === "claude-agent"
-        if (gen === generation) setClaude(isClaude && CONFIG.source !== "local" ? claudeUsageFromMessages(msgs) : null)
+        if (gen === generation) setClaude(isClaude && CONFIG.source !== "local" ? claudeSnapshot() : null)
         const d = await computeDiff()
         if (gen === generation) setDiff(d)
         // A janela do host não cobre a sessão? Busca mais histórico (com throttle)
@@ -1276,7 +1290,7 @@ function UsageBar(props: { context: any; sessionID: string; part: "plan" | "rest
           setOfficial(null)
           setOfficialError(null)
           setMeters([])
-          const usage = claudeUsageFromMessages(msgs)
+          const usage = claudeSnapshot()
           if (gen === generation) setClaude(usage)
         } else {
           setClaude(null)
@@ -1357,6 +1371,29 @@ function UsageBar(props: { context: any; sessionID: string; part: "plan" | "rest
 
   const refreshTimer = setInterval(() => void refresh(true), CONFIG.refreshSeconds * 1000)
   onCleanup(() => clearInterval(refreshTimer))
+
+  // A claude-agent response that finishes brings a new rate limit snapshot: apply
+  // it right away instead of waiting for the refresh timer. Synchronous, so it
+  // never collides with a refresh in flight.
+  const liveClaudeKey = createMemo(() => {
+    const usage = claudeUsageFromMessages(liveMessages())
+    if (!usage) return ""
+    return `${usage.observedAt}|${usage.windows.map((w) => `${w.name}:${w.percent}:${w.resetsAt}`).join(",")}`
+  })
+  createEffect(() => {
+    if (!liveClaudeKey() || CONFIG.source === "local") return
+    const m = untrack(model)
+    if (m?.providerID && m.providerID !== "claude-agent") return
+    const usage = untrack(claudeSnapshot)
+    const cur = untrack(claude)
+    if (!usage || (cur && cur.observedAt > usage.observedAt)) return
+    if (part === "plan") {
+      setOfficial(null)
+      setOfficialError(null)
+      setMeters([])
+    }
+    setClaude(usage)
+  })
 
   const clock = setInterval(() => setNow(Date.now()), 15_000)
   onCleanup(() => clearInterval(clock))
