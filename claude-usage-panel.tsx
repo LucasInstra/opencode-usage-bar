@@ -9,7 +9,7 @@
 // do not stretch with the overlay panel.
 
 import { createMemo, createSignal, For, onCleanup } from "solid-js"
-import { ago, computeWindows, readClaudeUsage } from "./scripts/claude-usage.js"
+import { ago, computeWindows, forecastWindow, readClaudeUsage } from "./scripts/claude-usage.js"
 
 // The dialog API sizes are 60 (medium), 88 (large) and 116 (xlarge) columns wide,
 // frame included. `medium` minus a 1-column border on each side leaves 58 columns;
@@ -20,7 +20,18 @@ export const MAX_WIDTH = 84
 export const CONTENT_WIDTH = 54
 
 // Color roles; the component maps them to theme colors.
-export type Role = "title" | "heading" | "muted" | "text" | "warn" | "danger" | "fill" | "empty"
+export type Role =
+  | "title"
+  | "heading"
+  | "muted"
+  | "text"
+  | "warn"
+  | "danger"
+  | "accent"
+  | "plain"
+  | "alert"
+  | "fill"
+  | "empty"
 export type Segment = { t: string; role: Role }
 export type Line = Segment[]
 
@@ -141,6 +152,10 @@ export function summaryText(data: any, now: number, mode: UsageMode = "left"): s
     const label = w.key === "five_hour" ? "5-hour limit" : w.key === "seven_day" ? "Weekly limit" : w.label
     const reset = resetText(w, now)
     out.push(`${label}: ${value}% ${mode}${reset ? ` · ${reset}` : ""}`)
+    if (w.key === "seven_day" && typeof snapshot?.time === "number") {
+      const forecast = forecastWindow(w, snapshot.time, now)
+      if (forecast) out.push(forecast.text)
+    }
   }
   const footer = footerText(data, now)
   if (footer) out.push(footer)
@@ -172,18 +187,36 @@ export function buildLines(data: any, now: number, width = CONTENT_WIDTH, mode: 
     const right = `${value}% ${mode}`
     const resetWidth = Math.max(0, W - right.length - 1)
     const gap = Math.max(1, W - Math.min(reset.length, resetWidth) - right.length)
+    // Projection under the weekly window: on the pace seen so far, does the
+    // allowance last until the reset? Only the weekly window gets it; the 5h one
+    // turns over too fast for the estimate to say anything useful.
+    const forecast =
+      w.key === "seven_day" && typeof snapshot?.time === "number"
+        ? forecastWindow(w, snapshot.time, now)
+        : null
     lines.push([{ t: heading, role: "heading" }])
     lines.push([
       { t: clip(reset, resetWidth), role: "muted" },
       { t: " ".repeat(gap), role: "muted" },
-      { t: right, role: pctRole(used) },
+      // The weekly percentage carries the forecast tone so the number and the
+      // line under the bar read as one message; the 5-hour one keeps the
+      // threshold color, since it is the window that turns over fastest.
+      { t: right, role: forecast ? forecast.tone : w.key === "seven_day" ? "text" : pctRole(used) },
     ])
     const b = bar(value, W)
     lines.push([
       { t: b.filled, role: "fill" },
       { t: b.empty, role: "empty" },
     ])
-    lines.push([])
+    // A blank row keeps the forecast apart from the bar.
+    if (forecast) {
+      lines.push([])
+      lines.push([{ t: forecast.text, role: forecast.tone }])
+    }
+    // The last window already ends the body; the trailing blank there would
+    // stack with the body padding. Only keep it between windows.
+    const last = w === windows[windows.length - 1]
+    if (!forecast || !last) lines.push([])
   }
   if (windows.length === 0) {
     lines.push([{ t: "No Claude usage data yet", role: "muted" }])
@@ -215,6 +248,15 @@ export function ClaudeUsageDialog(props: { context: any; sessionID: string }) {
     // the theme error color. Both come from the active theme, not fixed hex values.
     warn: hueStep(theme, "interactive", 200) ?? pick(theme, "text.feedback.warning.base", "#e5c07b"),
     danger: pick(theme, "text.feedback.error.base", "#f38b8b"),
+    // Forecast line roles: orange, white, red and the muted gray above.
+    // Orange comes from the theme accent family (orng points `accent`/`neutral`
+    // at gray, `interactive` is the real accent), then the warning token.
+    accent:
+      hueStep(theme, "interactive", 400) ??
+      hueStep(theme, "orange", 400) ??
+      pick(theme, "text.feedback.warning.base", "#e0a458"),
+    plain: pick(theme, "text.base", "#ffffff"),
+    alert: pick(theme, "text.feedback.error.base", hueStep(theme, "red", 400) ?? "#f38b8b"),
     fill: textBase,
     empty: grayStep(theme, 400) ?? "#474747",
   }

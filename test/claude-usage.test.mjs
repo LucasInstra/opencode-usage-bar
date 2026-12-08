@@ -12,20 +12,21 @@ import { dirname, join } from "node:path"
 
 const here = dirname(fileURLToPath(import.meta.url))
 const SOURCE = readFileSync(join(here, "..", "tui.tsx"), "utf8")
+const SCRIPTS = readFileSync(join(here, "..", "scripts", "claude-usage.js"), "utf8")
 
-function extractFunction(name) {
-  const start = SOURCE.indexOf(`function ${name}(`)
-  assert.notEqual(start, -1, `função ${name} não encontrada no tui.tsx`)
+function extractFunction(name, source = SOURCE) {
+  const start = source.indexOf(`function ${name}(`)
+  assert.notEqual(start, -1, `função ${name} não encontrada`)
   let depth = 0
-  let i = SOURCE.indexOf("{", start)
-  for (; i < SOURCE.length; i++) {
-    if (SOURCE[i] === "{") depth++
-    else if (SOURCE[i] === "}") {
+  let i = source.indexOf("{", start)
+  for (; i < source.length; i++) {
+    if (source[i] === "{") depth++
+    else if (source[i] === "}") {
       depth--
       if (depth === 0) break
     }
   }
-  return SOURCE.slice(start, i + 1)
+  return source.slice(start, i + 1)
 }
 
 // Remove anotações só na lista de parâmetros e no tipo de retorno. Um stripper
@@ -56,6 +57,14 @@ const { claudeUsageFromMessages, claudeWindowLabel } = new Function(
     stripTypes(extractFunction("claudeUsageFromMessages")),
     stripTypes(extractFunction("claudeWindowLabel")),
     "return { claudeUsageFromMessages, claudeWindowLabel }",
+  ].join("\n"),
+)()
+
+const { forecastWindow } = new Function(
+  [
+    extractFunction("shortDuration", SCRIPTS),
+    extractFunction("forecastWindow", SCRIPTS),
+    "return { forecastWindow }",
   ].join("\n"),
 )()
 
@@ -133,4 +142,72 @@ test("rótulos das janelas", () => {
   assert.equal(claudeWindowLabel("five_hour"), "5h")
   assert.equal(claudeWindowLabel("seven_day"), "7d")
   assert.equal(claudeWindowLabel("other"), "other")
+})
+
+// Estimativa sob a janela semanal (forecastWindow).
+const DAY = 86_400_000
+const NOW = 1_800_000_000_000
+
+test("estimativa: no ritmo atual o limite acaba antes do reset", () => {
+  // 5 dias de janela transcorridos, 2 dias para resetar, 75% usados.
+  const w = { key: "seven_day", percent: 75, resetsAt: NOW + 2 * DAY }
+  const f = forecastWindow(w, NOW, NOW)
+  assert.equal(f.kind, "exhausts")
+  assert.equal(f.text, "On this pace, you'd run out 8h before the reset")
+  assert.equal(f.tone, "accent")
+})
+
+test("estimativa: sobra folga até o reset", () => {
+  const w = { key: "seven_day", percent: 21, resetsAt: NOW + 4 * DAY }
+  const f = forecastWindow(w, NOW, NOW)
+  // 3 dias transcorridos: 21% -> 7%/dia, 4 dias restantes -> ~49%.
+  assert.equal(f.kind, "spare")
+  assert.equal(f.projected, 49)
+  assert.equal(f.text, "On this pace, you'd finish the week at ~49%")
+  assert.equal(f.tone, "plain")
+})
+
+test("estimativa: projeção perto do limite continua no tom neutro", () => {
+  const w = { key: "seven_day", percent: 40, resetsAt: NOW + 4 * DAY }
+  const f = forecastWindow(w, NOW, NOW)
+  assert.equal(f.kind, "spare")
+  assert.equal(f.projected, 93)
+  assert.equal(f.tone, "plain")
+})
+
+test("estimativa: limite atingido e cedo demais na janela", () => {
+  const full = forecastWindow({ key: "seven_day", percent: 100, resetsAt: NOW + 2 * DAY }, NOW, NOW)
+  assert.equal(full.kind, "full")
+  assert.equal(full.text, "Weekly limit reached, resets in 2d")
+  assert.equal(full.tone, "alert")
+  // Janela começou há uma hora: amostra curta demais.
+  const early = forecastWindow({ key: "seven_day", percent: 3, resetsAt: NOW + 7 * DAY - 3_600_000 }, NOW, NOW)
+  assert.equal(early.kind, "early")
+  assert.equal(early.text, "Too early in the week to estimate")
+  assert.equal(early.tone, "muted")
+})
+
+test("estimativa: sem uso, janela já resetada ou sem resetsAt devolve null", () => {
+  assert.equal(forecastWindow({ key: "seven_day", percent: 0, resetsAt: NOW + DAY }, NOW, NOW), null)
+  assert.equal(forecastWindow({ key: "seven_day", percent: 50, resetsAt: NOW - 1 }, NOW, NOW), null)
+  assert.equal(forecastWindow({ key: "seven_day", percent: 50, resetsAt: null }, NOW, NOW), null)
+  assert.equal(forecastWindow({ key: "seven_day", percent: 50 }, NOW, NOW), null)
+})
+
+test("estimativa usa o ritmo do snapshot, não do relógio atual", () => {
+  // Janela com 4 dias transcorridos e 3 até o reset; o snapshot é de 2 dias atrás.
+  const w = { key: "seven_day", percent: 40, resetsAt: NOW + 3 * DAY }
+  const f = forecastWindow(w, NOW - 2 * DAY, NOW)
+  // 40% em 2 dias = 20%/dia; restam 5 dias a partir do snapshot -> acaba em 3.
+  assert.equal(f.kind, "exhausts")
+  assert.equal(f.text, "On this pace, you'd run out 2d before the reset")
+})
+
+test("estimativa com o formato real do banco", () => {
+  const snapshotTime = Date.parse("2026-12-08T03:08:47.191Z")
+  const w = { key: "seven_day", percent: 76, resetsAt: Date.parse("2026-12-11T04:00:00Z") }
+  const f = forecastWindow(w, snapshotTime, Date.parse("2026-12-08T04:00:00Z"))
+  assert.equal(f.kind, "exhausts")
+  assert.equal(f.tone, "accent")
+  assert.equal(f.text, "On this pace, you'd run out 1d18h before the reset")
 })

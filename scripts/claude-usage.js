@@ -172,6 +172,85 @@ export function computeWindows(snapshot, now = Date.now()) {
   return out
 }
 
+// Compact duration for the forecast line: "2d3h", "5h10m", "42m", "18s".
+export function shortDuration(ms) {
+  const total = Math.max(0, Math.round(Math.abs(ms) / 1000))
+  const d = Math.floor(total / 86400)
+  const h = Math.floor((total % 86400) / 3600)
+  const m = Math.floor((total % 3600) / 60)
+  if (d > 0) return `${d}d${h > 0 ? `${h}h` : ""}`
+  if (h > 0) return `${h}h${m > 0 ? `${m}m` : ""}`
+  if (m > 0) return `${m}m`
+  return `${total}s`
+}
+
+// Linear projection of a plan window from the usage already observed. The pace
+// uses the part of the window that had elapsed when the snapshot was taken, not
+// now, so a stale snapshot is not projected as cheaper than it really was.
+// Returns null when there is nothing worth saying (no usage yet, window already
+// reset, or a snapshot from a closed window). `kind` is one of "exhausts",
+// "spare", "full" or "early"; `tone` is the theme role for the line:
+//   exhausts -> "accent" (orange), spare -> "plain" (white),
+//   full -> "alert" (red), early -> "muted" (gray).
+export function forecastWindow(w, snapshotTime, now = Date.now()) {
+  if (!w || typeof w.percent !== "number" || !Number.isFinite(w.percent)) return null
+  const windowMs = w.key === "five_hour" ? 5 * 3_600_000 : w.key === "seven_day" ? 7 * 86_400_000 : null
+  if (!windowMs) return null
+  const resetsAt = Number(w.resetsAt)
+  if (!Number.isFinite(resetsAt) || !Number.isFinite(snapshotTime)) return null
+  if (snapshotTime >= resetsAt) return null
+  const resetIn = resetsAt - now
+  if (resetIn <= 0) return null
+  if (w.percent >= 100) {
+    return {
+      kind: "full",
+      projected: 100,
+      resetIn,
+      etaFull: 0,
+      text: `Weekly limit reached, resets in ${shortDuration(resetIn)}`,
+      tone: "alert",
+    }
+  }
+  const elapsed = Math.min(windowMs, Math.max(0, snapshotTime - (resetsAt - windowMs)))
+  // Under ~4% of the window the sample is too short to extrapolate from.
+  if (elapsed < windowMs * 0.04) {
+    return {
+      kind: "early",
+      projected: null,
+      resetIn,
+      etaFull: null,
+      text: "Too early in the week to estimate",
+      tone: "muted",
+    }
+  }
+  if (w.percent <= 0) return null
+  const perMs = w.percent / elapsed
+  const toReset = resetsAt - snapshotTime
+  const etaFull = (100 - w.percent) / perMs
+  const projected = Math.round(w.percent * (windowMs / elapsed))
+  if (etaFull >= toReset) {
+    const spare = 100 - projected
+    return {
+      kind: "spare",
+      projected,
+      resetIn,
+      etaFull,
+      spare,
+      text: `On this pace, you'd finish the week at ~${projected}%`,
+      tone: "plain",
+    }
+  }
+  const spareMs = toReset - etaFull
+  return {
+    kind: "exhausts",
+    projected,
+    resetIn,
+    etaFull,
+    text: `On this pace, you'd run out ${shortDuration(spareMs)} before the reset`,
+    tone: "accent",
+  }
+}
+
 export function readClaudeUsage(options = {}) {
   const { days = 7, daily = true } = options
   const snapshot = readLatestSnapshot()
