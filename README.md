@@ -44,6 +44,8 @@ When the session's model comes from the **Claude Agent** provider, the session c
 
 The value is a snapshot of the last Claude Agent response, not a poll. If you stop sending messages it stops moving until the next one. Session cost stays `0` because the subscription covers those requests, and there is no monthly dollar cap: Claude Pro limits are the 5h and 7d windows.
 
+The footer picks the provider from the session's own message stream: the newest `model-switched` message wins over the last reply (a fresh switch has no reply yet), then the model that produced the last reply, then the prompt/session model. This keeps a model switch after `/compact` from leaving the footer on the previous provider. When the message store no longer carries `native.rateLimit` (for example after the host reloads the session), the footer falls back to the newest snapshot in the local database, the same source `/claude-usage` reads.
+
 Run `/claude-usage` for a dialog with both windows, their resets, and the current session's context and token use.
 
 Set `source: "local"` to opt out and keep the local estimate instead.

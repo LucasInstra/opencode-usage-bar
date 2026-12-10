@@ -52,11 +52,12 @@ function stripTypes(code) {
   return `${code.slice(0, open + 1)}${params})${rest}`
 }
 
-const { claudeUsageFromMessages, claudeWindowLabel } = new Function(
+const { claudeUsageFromMessages, claudeWindowLabel, usageProvider } = new Function(
   [
     stripTypes(extractFunction("claudeUsageFromMessages")),
     stripTypes(extractFunction("claudeWindowLabel")),
-    "return { claudeUsageFromMessages, claudeWindowLabel }",
+    stripTypes(extractFunction("usageProvider")),
+    "return { claudeUsageFromMessages, claudeWindowLabel, usageProvider }",
   ].join("\n"),
 )()
 
@@ -142,6 +143,36 @@ test("rótulos das janelas", () => {
   assert.equal(claudeWindowLabel("five_hour"), "5h")
   assert.equal(claudeWindowLabel("seven_day"), "7d")
   assert.equal(claudeWindowLabel("other"), "other")
+})
+
+// Quem manda no rodapé: modelo trocado depois da última resposta, resposta
+// mais recente, ou o fallback (seleção do prompt / modelo da sessão).
+const reply = (provider, extra = {}) => ({ type: "assistant", model: { providerID: provider }, ...extra })
+const switched = (provider) => ({ type: "model-switched", model: { providerID: provider } })
+
+test("provider: usa o modelo da última resposta", () => {
+  assert.equal(usageProvider([reply("opencode-go"), reply("claude-agent")]), "claude-agent")
+})
+
+test("provider: troca depois da última resposta vence (ex.: apos /compact)", () => {
+  const msgs = [reply("opencode-go"), switched("claude-agent")]
+  assert.equal(usageProvider(msgs), "claude-agent")
+})
+
+test("provider: troca de volta vence a resposta antiga do Claude", () => {
+  const msgs = [reply("claude-agent"), switched("opencode-go")]
+  assert.equal(usageProvider(msgs), "opencode-go")
+})
+
+test("provider: resposta nova depois da troca volta a mandar", () => {
+  const msgs = [switched("claude-agent"), reply("opencode-go")]
+  assert.equal(usageProvider(msgs), "opencode-go")
+})
+
+test("provider: sem modelo nas mensagens usa o fallback", () => {
+  assert.equal(usageProvider([], "claude-agent"), "claude-agent")
+  assert.equal(usageProvider([{ type: "assistant" }, { type: "user" }], "opencode-go"), "opencode-go")
+  assert.equal(usageProvider([reply("claude-agent")], null), "claude-agent")
 })
 
 // Estimativa sob a janela semanal (forecastWindow).

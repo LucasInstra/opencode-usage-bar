@@ -10,6 +10,7 @@ import { readFileSync, watch, writeFileSync } from "node:fs"
 import { homedir } from "node:os"
 import { join } from "node:path"
 import { openClaudeUsage } from "./claude-usage-panel"
+import { readClaudeUsage } from "./scripts/claude-usage.js"
 // ---------------------------------------------------------------- limit tables
 // Monthly limits (US$) per model, used only by the local estimate (console/local).
 // Mirrors https://opencode.ai/docs/go; refresh with scripts/sync-limits.ts.
@@ -753,6 +754,33 @@ function claudeWindowLabel(name: string): string {
   return name
 }
 
+// Provider that owns the footer's usage display. The newest model switch wins
+// over the last reply (a fresh switch has no reply yet), then the model that
+// produced the last reply, then the caller's fallback (prompt/session model).
+// Reading the session's own message stream matters after a compaction: the
+// prompt selection can lag behind the model the session is actually on.
+function usageProvider(msgs: any[], fallback: string | null = null): string | null {
+  let lastReply = -1
+  let lastSwitch = -1
+  let replyProvider = ""
+  let switchProvider = ""
+  for (let i = 0; i < (msgs?.length ?? 0); i++) {
+    const msg = msgs[i]
+    const provider = msg?.model?.providerID
+    if (!provider) continue
+    if (msg?.type === "assistant") {
+      lastReply = i
+      replyProvider = String(provider)
+    } else if (msg?.type === "model-switched") {
+      lastSwitch = i
+      switchProvider = String(provider)
+    }
+  }
+  if (lastSwitch > lastReply) return switchProvider
+  if (lastReply >= 0) return replyProvider
+  return fallback
+}
+
 // custo do modelo via API do Console (fallback account-wide)
 async function consoleModelCost(m: any): Promise<number | null> {
   if (!getConsoleKey()) return null
@@ -1050,8 +1078,38 @@ function UsageBar(props: { context: any; sessionID: string; part: "plan" | "rest
     }
   }
 
+  // Used by both footer parts to decide between the Claude plan windows and the
+  // Go cost. The session's live list wins so a model switch is honoured before
+  // the next refresh tick.
+  function currentProvider(): string | null {
+    return usageProvider(liveMessages(), model()?.providerID ?? session()?.model?.providerID ?? null)
+  }
+
+  let dbClaude: ClaudeUsage | null = null
+  let dbClaudeAt = 0
+
   function claudeSnapshot(): ClaudeUsage | null {
-    return claudeUsageFromMessages([...allMessages(), ...liveMessages()])
+    const inMemory = claudeUsageFromMessages([...allMessages(), ...liveMessages()])
+    if (inMemory) return inMemory
+    // After `/compact` the host reloads the session and the provider payload
+    // (`native.rateLimit`) may be missing from the store. Fall back to the newest
+    // snapshot in the local database, the same source `/claude-usage` reads.
+    const now = Date.now()
+    if (now - dbClaudeAt < 15_000) return dbClaude
+    dbClaudeAt = now
+    try {
+      const snapshot = readClaudeUsage({ daily: false })?.snapshot
+      if (!snapshot || snapshot.error || typeof snapshot.time !== "number") {
+        dbClaude = null
+        return null
+      }
+      dbClaude = claudeUsageFromMessages([
+        { type: "assistant", time: snapshot.time, native: { rateLimit: { unifiedWindows: snapshot.windows } } },
+      ])
+    } catch {
+      dbClaude = null
+    }
+    return dbClaude
   }
 
   // Varre as mensagens visíveis e devolve o custo já precificado passo a passo,
@@ -1269,9 +1327,7 @@ function UsageBar(props: { context: any; sessionID: string; part: "plan" | "rest
       if (part === "rest") {
         // Uso do plano Claude também no slot do custo: o snapshot vem das mensagens,
         // sem rede, então cabe no refresh do rodapé.
-        const msgs = allMessages()
-        const lastAssist = [...msgs].reverse().find((x: any) => x?.type === "assistant")
-        const isClaude = (m?.providerID ?? lastAssist?.model?.providerID) === "claude-agent"
+        const isClaude = currentProvider() === "claude-agent"
         if (gen === generation) setClaude(isClaude && CONFIG.source !== "local" ? claudeSnapshot() : null)
         const d = await computeDiff()
         if (gen === generation) setDiff(d)
@@ -1283,9 +1339,7 @@ function UsageBar(props: { context: any; sessionID: string; part: "plan" | "rest
       if (part === "plan" && CONFIG.show.plan) {
         // O provedor decide a fonte: claude-agent usa o rate limit da assinatura
         // gravado na própria resposta; todo o resto segue o fluxo da Go.
-        const msgs = allMessages()
-        const lastAssist = [...msgs].reverse().find((x: any) => x?.type === "assistant")
-        const isClaude = (m?.providerID ?? lastAssist?.model?.providerID) === "claude-agent"
+        const isClaude = currentProvider() === "claude-agent"
         if (isClaude && CONFIG.source !== "local") {
           setOfficial(null)
           setOfficialError(null)
@@ -1380,10 +1434,25 @@ function UsageBar(props: { context: any; sessionID: string; part: "plan" | "rest
     if (!usage) return ""
     return `${usage.observedAt}|${usage.windows.map((w) => `${w.name}:${w.percent}:${w.resetsAt}`).join(",")}`
   })
+
+  // Who owns the footer can change without a session/folder change (model switch,
+  // first reply after a switch, a compaction). Refresh on the transition, but not
+  // on mount: the scope effect already did that one.
+  let lastProvider: string | undefined
+  createEffect(() => {
+    const provider = currentProvider() ?? ""
+    if (lastProvider === undefined) {
+      lastProvider = provider
+      return
+    }
+    if (provider === lastProvider) return
+    lastProvider = provider
+    void refresh(true)
+  })
+
   createEffect(() => {
     if (!liveClaudeKey() || CONFIG.source === "local") return
-    const m = untrack(model)
-    if (m?.providerID && m.providerID !== "claude-agent") return
+    if (currentProvider() !== "claude-agent") return
     const usage = untrack(claudeSnapshot)
     const cur = untrack(claude)
     if (!usage || (cur && cur.observedAt > usage.observedAt)) return
