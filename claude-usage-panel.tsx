@@ -264,14 +264,15 @@ export function ClaudeUsageDialog(props: { context: any; sessionID: string }) {
   const [data, setData] = createSignal(read())
   const [now, setNow] = createSignal(Date.now())
 
-  let seconds = 0
+  // One tick per second: the clocks and the forecast always move, and the
+  // snapshot is re-read every tick so a response that lands while the popup is
+  // open shows up right away instead of waiting for the next 15s window. The
+  // query is a single indexed row (well under a millisecond).
   const clock = setInterval(() => {
     setNow(Date.now())
-    seconds += 1
-    if (seconds % 15 === 0) {
-      const next = read()
-      if (!next.snapshot || !next.snapshot.error) setData(next)
-    }
+    const next = read()
+    // Keep the previous values on a read error instead of blanking the popup.
+    if (!next.snapshot || !next.snapshot.error) setData(next)
   }, 1000)
   onCleanup(() => clearInterval(clock))
 
