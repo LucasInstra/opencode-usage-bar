@@ -586,7 +586,7 @@ function levelText(level: string, dir: string, display: string): string {
     case "full":
       return display
     case "short":
-      // Intermediário: só a última pasta (~/GitLab/in.pulse-analytics -> in.pulse-analytics).
+      // Intermediário: só a última pasta (~/projects/my-app -> my-app).
       return lastSegment(display)
     case "initials":
       return initialsPath(display, CONFIG.compact.initials.from, CONFIG.compact.initials.min)
