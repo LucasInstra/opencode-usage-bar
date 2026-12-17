@@ -7,7 +7,7 @@
 [![opencode](https://img.shields.io/badge/opencode-v2-0f766e)](https://opencode.ai/v2/docs/)
 
 ```
-~/projects/acme-web-app:feature/add-search-filters  86%        297.0K (30%)  (+0 -0)  $0.18
+~/projects/acme-web-app:feature/add-search-filters (+0 -0)  86%        297.0K (30%)  $0.18
 ```
 
 </div>
@@ -131,7 +131,7 @@ The script matches docs labels to real model ids from the Go models endpoint, ke
 
 ## Click to compact
 
-Click the folder or the branch label to cycle through shorter forms; each click goes one level deeper and wraps around:
+Click the `:` between folder and branch to collapse the branch and the diff behind a `›` (click it to expand). Click the folder or the branch label to cycle through shorter forms; each click goes one level deeper and wraps around:
 
 ```
 ~/projects/acme-web-app     →   acme-web-app           →   awa        →   acme (alias)   →   back
@@ -178,8 +178,8 @@ The "default" column is what the plugin uses when a key is missing or invalid. T
 | `compact.alias` | `{ "folder": "nick" }` | `{}` | nickname per folder name or full path (case-insensitive) |
 | `compact.initials` | `{ from: last \| lastTwo \| whole, min: 1-8 }` | `last`, `3` | initials source and minimum length for one-word names |
 | `compact.pathLevels` | `full`, `short`, `initials`, `alias` | all four | path level order |
-| `compact.branchLevels` | `full`, `short`, `initials`, `hidden` | `full`, `short`, `initials`, `hidden` | branch level order (`hidden` needs `hideMainBranch`) |
-| `compact.hideMainBranch` | boolean | `true` | allow hiding `main`/`master` in the compacted branch |
+| `compact.branchLevels` | `full`, `short`, `initials`, `hidden` | `full`, `short`, `initials` | branch level order (`hidden` needs `hideMainBranch`) |
+| `compact.hideMainBranch` | boolean | `false` | allow hiding `main`/`master` in the compacted branch |
 | `compact.hiddenBranchMarker` | string (up to 3 chars) | `›` | clickable marker shown in place of a hidden branch; clicking it brings the branch back |
 | `compact.hover` | boolean | `true` | brighten on hover |
 | `compact.copy` | boolean | `false` | shift+click copies (OSC 52) |

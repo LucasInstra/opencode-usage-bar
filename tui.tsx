@@ -88,10 +88,9 @@ const DEFAULT_CONFIG: Config = {
     alias: {},
     initials: { from: "last", min: 3 },
     pathLevels: ["full", "short", "initials", "alias"],
-    // "hidden" only applies to main/master (hideMainBranch); a "›" marker stays
-    // in its place and clicking it brings the branch back.
-    branchLevels: ["full", "short", "initials", "hidden"],
-    hideMainBranch: true,
+    branchLevels: ["full", "short", "initials"],
+    hideMainBranch: false,
+    // Shown in place of ":branch (diff)" when collapsed; clicking it expands.
     hiddenBranchMarker: "›",
     hover: true,
     copy: false,
@@ -405,6 +404,8 @@ function cycleStart(cycle: Cycle, nowMs: number): number {
 const pathLevelIndex = new Map<string, number>()
 const branchLevelIndex = new Map<string, number>()
 const diffScopeIndex = new Map<string, DiffScope>()
+// Repos where branch and diff are collapsed behind the marker (click on ":").
+const collapsedIndex = new Set<string>()
 const [compactTick, setCompactTick] = createSignal(0)
 const COMPACT_STATE_URL = new URL("./compact-state.json", import.meta.url)
 let compactStateLoaded = false
@@ -420,6 +421,8 @@ function applyCompactState(raw: string): void {
     const parsed = JSON.parse(raw)
     pathLevelIndex.clear()
     branchLevelIndex.clear()
+    collapsedIndex.clear()
+    for (const key of Array.isArray(parsed?.collapsed) ? parsed.collapsed : []) if (typeof key === "string") collapsedIndex.add(key)
     for (const [key, value] of Object.entries(parsed?.path ?? {})) if (Number.isFinite(value)) pathLevelIndex.set(key, Number(value))
     for (const [key, value] of Object.entries(parsed?.branch ?? {})) if (Number.isFinite(value)) branchLevelIndex.set(key, Number(value))
     for (const [key, value] of Object.entries(parsed?.diff ?? {})) {
@@ -452,6 +455,7 @@ function saveCompactState(): void {
         path: Object.fromEntries(pathLevelIndex),
         branch: Object.fromEntries(branchLevelIndex),
         diff: Object.fromEntries(diffScopeIndex),
+        collapsed: [...collapsedIndex],
       },
       null,
       2,
@@ -998,7 +1002,7 @@ function UsageBar(props: { context: any; sessionID: string; part: "plan" | "rest
   // pickColor accepts the RGBA values newer themes resolve to; the local `pick`
   // only accepts strings and would fall back to the hex below.
   const warnColor = CONFIG.contextWarn.color || pickColor(theme, "border.base", "#e0a458")
-  const [hover, setHover] = createSignal<"path" | "branch" | "diff" | "plan" | "cost" | "context" | null>(null)
+  const [hover, setHover] = createSignal<"path" | "sep" | "branch" | "diff" | "plan" | "cost" | "context" | null>(null)
 
   const [official, setOfficial] = createSignal<OfficialUsage | null>(null)
   const [officialError, setOfficialError] = createSignal<{ failure: OfficialFailure; at: number } | null>(null)
@@ -1414,11 +1418,15 @@ function UsageBar(props: { context: any; sessionID: string; part: "plan" | "rest
         // sem rede, então cabe no refresh do rodapé.
         const isClaude = currentProvider() === "claude-agent"
         if (gen === generation) setClaude(isClaude && CONFIG.source !== "local" ? claudeSnapshot() : null)
-        const d = await computeDiff()
-        if (gen === generation) setDiff(d)
         // A janela do host não cobre a sessão? Busca mais histórico (com throttle)
         // para reduzir o trecho estimado do custo.
         if (!windowIsComplete(session(), visibleMessages().seen)) void ensureHistory()
+      }
+
+      // The diff sits next to the branch, in the left part.
+      if (part === "plan") {
+        const d = await computeDiff()
+        if (gen === generation) setDiff(d)
       }
 
       if (part === "plan" && CONFIG.show.plan) {
@@ -1573,8 +1581,23 @@ function UsageBar(props: { context: any; sessionID: string; part: "plan" | "rest
     return branchLevelText(currentLevel(branchLevelIndex, (dirKey() || b), levels), b)
   })
 
-  // Branch on the "hidden" level: a clickable marker stands in for it.
-  const branchHidden = createMemo(() => !!CONFIG.show.branch && !!branch() && branchText() === "")
+  // Branch and diff collapsed behind the marker for this repo (click on ":").
+  const collapsed = createMemo(() => {
+    compactTick()
+    return !!CONFIG.show.branch && !!branch() && collapsedIndex.has(dirKey())
+  })
+
+  function toggleCollapsed(e: any) {
+    if (!isLeftClick(e)) return
+    e?.stopPropagation?.()
+    const dir = dirKey()
+    if (!dir) return
+    loadCompactState()
+    if (collapsedIndex.has(dir)) collapsedIndex.delete(dir)
+    else collapsedIndex.add(dir)
+    saveCompactState()
+    setCompactTick((x) => x + 1)
+  }
 
   // Official fetch failed (source auto/official): the number becomes a clickable "!".
   // No credential at all is not a failure: keep the documented fallback (~NN%).
@@ -1851,7 +1874,7 @@ function UsageBar(props: { context: any; sessionID: string; part: "plan" | "rest
     return `${c.estimated ? "~" : ""}${fmtCost(c.value)}${suffix}`
   })
 
-  const hot = (kind: "path" | "branch" | "diff" | "cost") =>
+  const hot = (kind: "path" | "sep" | "branch" | "diff" | "cost") =>
     CONFIG.compact.hover && hover() === kind ? bright : muted
 
   if (part === "plan") {
@@ -1884,9 +1907,27 @@ function UsageBar(props: { context: any; sessionID: string; part: "plan" | "rest
               <text fg={hot("path")}>{pathText()}</text>
             </box>
           ) : null}
-          {/* Same "folder:branch" shape as the native footer, without a "git:" label. */}
-          {pathText() && branchText() ? <text fg={muted}>:</text> : null}
-          {branchText() ? (
+          {/* "folder:branch (diff)". Clicking ":" collapses branch and diff behind
+              the marker; clicking the marker expands them again. */}
+          {collapsed() ? (
+            <box
+              onMouseOver={() => CONFIG.compact.hover && setHover("sep")}
+              onMouseOut={() => hover() === "sep" && setHover(null)}
+              onMouseUp={toggleCollapsed}
+            >
+              <text fg={hover() === "sep" ? hot("sep") : muted}>{CONFIG.compact.hiddenBranchMarker}</text>
+            </box>
+          ) : null}
+          {!collapsed() && pathText() && branchText() ? (
+            <box
+              onMouseOver={() => CONFIG.compact.hover && setHover("sep")}
+              onMouseOut={() => hover() === "sep" && setHover(null)}
+              onMouseUp={toggleCollapsed}
+            >
+              <text fg={hover() === "sep" ? hot("sep") : muted}>:</text>
+            </box>
+          ) : null}
+          {!collapsed() && branchText() ? (
             <box
               onMouseOver={() => CONFIG.compact.hover && setHover("branch")}
               onMouseOut={() => hover() === "branch" && setHover(null)}
@@ -1895,16 +1936,17 @@ function UsageBar(props: { context: any; sessionID: string; part: "plan" | "rest
               <text fg={hot("branch")}>{branchText()}</text>
             </box>
           ) : null}
-          {branchHidden() ? (
+          {!collapsed() && diffText() ? <text fg={muted}> </text> : null}
+          {!collapsed() && diffText() ? (
             <box
-              onMouseOver={() => CONFIG.compact.hover && setHover("branch")}
-              onMouseOut={() => hover() === "branch" && setHover(null)}
-              onMouseUp={clickBranch}
+              onMouseOver={() => CONFIG.compact.hover && setHover("diff")}
+              onMouseOut={() => hover() === "diff" && setHover(null)}
+              onMouseUp={clickDiff}
             >
-              <text fg={hover() === "branch" ? hot("branch") : muted}>{CONFIG.compact.hiddenBranchMarker}</text>
+              <text fg={hot("diff")}>{diffText()}</text>
             </box>
           ) : null}
-          {(pathText() || branchText() || branchHidden()) && planText() ? <text fg={muted}>{"  "}</text> : null}
+          {(pathText() || branchText() || collapsed()) && planText() ? <text fg={muted}>{"  "}</text> : null}
           {planText() ? (
             planFailed() ? (
               <box
@@ -1950,17 +1992,7 @@ function UsageBar(props: { context: any; sessionID: string; part: "plan" | "rest
             <text fg={muted}>{contextText()}</text>
           </box>
         ) : null}
-        {contextText() && diffText() ? <text fg={muted}>{"  "}</text> : null}
-        {diffText() ? (
-          <box
-            onMouseOver={() => CONFIG.compact.hover && setHover("diff")}
-            onMouseOut={() => hover() === "diff" && setHover(null)}
-            onMouseUp={clickDiff}
-          >
-            <text fg={hot("diff")}>{diffText()}</text>
-          </box>
-        ) : null}
-        {(contextText() || diffText()) && costText() ? <text fg={muted}>{"  "}</text> : null}
+        {contextText() && costText() ? <text fg={muted}>{"  "}</text> : null}
         {costText() ? (
           claudeSlotText() ? (
             <box
