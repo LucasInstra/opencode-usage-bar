@@ -23,7 +23,7 @@ The "how much of my plan did I burn?" number lives on the website, and the defau
 | Left | Folder | session directory, `~` for the home dir |
 | Left | Git branch | VCS info for the session location |
 | Left | **Plan usage %** | Go plans: official API `GET /zen/go/v1/usage` (monthly window); click it for the monthly forecast |
-| Right | Context | last assistant message tokens ÷ model context limit; click it for details and a compact/handoff tip. A muted `(!)` appears at `contextWarn.tokens` (default 300K; `0` disables, `contextWarn.color` sets the hex color) |
+| Right | Context | last assistant message tokens ÷ model context limit; a muted `!` appears before it at `contextWarn.tokens`, and clicking the `!` opens a small balloon with when to `/compact` and when to `/handoff`. The `!` threshold is `contextWarn.tokens` (default 300K; `0` disables, `contextWarn.color` sets a hex color, empty uses the theme border color) |
 | Right | Git diff | `(+additions -deletions)`; click toggles working tree vs whole feature (merge-base → worktree). Computed via `git` directly (the host API forces `core.autocrlf=false`, which inflates counts on CRLF worktrees) |
 | Right | Session cost | summed across the session family (session + subagents). Claude models via `claude-agent`: replaced by the subscription windows (`5h 74% · 7d 44%`) |
 

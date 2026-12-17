@@ -11,6 +11,8 @@ import { homedir } from "node:os"
 import { join } from "node:path"
 import { openClaudeUsage } from "./claude-usage-panel"
 import { openGoUsage, type GoUsageView, type LastAnswerView } from "./go-usage-panel"
+import { closeContextTipUnless, ContextTip, toggleContextTip } from "./context-panel"
+import { pick as pickColor } from "./claude-usage-panel"
 import { readClaudeUsage } from "./scripts/claude-usage.js"
 // ---------------------------------------------------------------- limit tables
 // Monthly limits (US$) per model, used only by the local estimate (console/local).
@@ -93,9 +95,9 @@ const DEFAULT_CONFIG: Config = {
     keybinds: { path: "alt+p", branch: "alt+g", diff: "alt+d" },
   },
   diff: { defaultScope: "working", marker: "≡" },
-  // Context size that shows the "(!)" compaction hint; 0 turns it off. The
-  // color is a muted amber on purpose: visible next to the gray, not alarming.
-  contextWarn: { tokens: 300_000, color: "#b39b6e" },
+  // Context size that shows the "!" compaction hint; 0 turns it off. Empty
+  // color = the theme border color, the same one the balloon border uses.
+  contextWarn: { tokens: 300_000, color: "" },
 }
 
 const SOURCES: Source[] = ["auto", "official", "console", "local"]
@@ -931,6 +933,9 @@ function UsageBar(props: { context: any; sessionID: string; part: "plan" | "rest
   const muted = pick(theme, "text.muted", "#8f8f8f")
   const bright = pick(theme, "text.default", pick(theme, "text.primary", pick(theme, "text.normal", "#d0d0d0")))
   const danger = pick(theme, "error", "#f38b8b")
+  // pickColor accepts the RGBA values newer themes resolve to; the local `pick`
+  // only accepts strings and would fall back to the hex below.
+  const warnColor = CONFIG.contextWarn.color || pickColor(theme, "border.base", "#e0a458")
   const [hover, setHover] = createSignal<"path" | "branch" | "diff" | "plan" | "cost" | "context" | null>(null)
 
   const [official, setOfficial] = createSignal<OfficialUsage | null>(null)
@@ -1719,42 +1724,27 @@ function UsageBar(props: { context: any; sessionID: string; part: "plan" | "rest
     }
   }
 
+  // Switching sessions closes the balloon opened in another one.
+  createEffect(() => closeContextTipUnless(props.sessionID))
+
   const contextWarnOn = createMemo(() => {
     const c = context()
     const limit = CONFIG.contextWarn.tokens
     return !!c && limit > 0 && c.tokens >= limit
   })
 
-  // Click on the context size: explains it and when to compact or hand off.
-  function clickContext(e: any) {
+  let contextRow: any = null
+
+  // Click on the "!": toggles the small compact/handoff balloon above it.
+  function clickContextWarn(e: any) {
     if (!isLeftClick(e)) return
     e?.stopPropagation?.()
-    const c = context()
-    if (!c) return
-    const lines = [`Context: ${fmtTokens(c.tokens)}${c.pct !== undefined ? ` (${c.pct}% of the window)` : ""}`]
-    if (c.limit) lines.push(`Window: ${fmtTokens(c.limit)}`)
-    if (c.modelID) lines.push(`Model: ${c.modelID}`)
-    const tk = c.tk ?? {}
-    lines.push(
-      `Last step: input ${fmtTokens(tk.input ?? 0)}, cache read ${fmtTokens(tk.cache?.read ?? 0)}, ` +
-        `cache write ${fmtTokens(tk.cache?.write ?? 0)}, output ${fmtTokens((tk.output ?? 0) + (tk.reasoning ?? 0))}`,
-    )
-    const limit = CONFIG.contextWarn.tokens
-    if (limit > 0) {
-      lines.push(
-        contextWarnOn()
-          ? `Above ${fmtTokens(limit)}: early instructions get less attention and each reply costs more.`
-          : `Hint threshold: ${fmtTokens(limit)}`,
-      )
-    }
-    lines.push("")
-    lines.push("Tip: same task, use /compact; new stage or another task, use /handoff and continue in /new.")
-    const message = lines.join("\n")
-    try {
-      void ctx.ui.dialog.alert({ title: "usage-bar: context", message })
-    } catch {
-      ctx.ui.toast.show({ message })
-    }
+    // Anchor on the rendered "!" + number row, not on the mouse: the balloon's
+    // right edge lines up with the end of the number, one row above it.
+    const row = contextRow
+    const right = row ? Number(row.screenX ?? row.x) + Number(row.width) : Number(e?.x ?? 0) + 1
+    const y = row ? Number(row.screenY ?? row.y) : Number(e?.y ?? 0)
+    toggleContextTip(right, y, props.sessionID, ctx.renderer)
   }
 
   const contextText = createMemo(() => {
@@ -1869,14 +1859,17 @@ function UsageBar(props: { context: any; sessionID: string; part: "plan" | "rest
     <ErrorBoundary fallback={<text fg={muted} />}>
       <box flexDirection="row">
         {contextText() ? (
-          <box
-            flexDirection="row"
-            onMouseOver={() => CONFIG.compact.hover && setHover("context")}
-            onMouseOut={() => hover() === "context" && setHover(null)}
-            onMouseUp={clickContext}
-          >
-            <text fg={hover() === "context" && CONFIG.compact.hover ? bright : muted}>{contextText()}</text>
-            {contextWarnOn() ? <text fg={CONFIG.contextWarn.color}>{" (!)"}</text> : null}
+          <box flexDirection="row" ref={(r: any) => (contextRow = r)}>
+            {contextWarnOn() ? (
+              <box
+                onMouseOver={() => CONFIG.compact.hover && setHover("context")}
+                onMouseOut={() => hover() === "context" && setHover(null)}
+                onMouseUp={clickContextWarn}
+              >
+                <text fg={hover() === "context" && CONFIG.compact.hover ? bright : warnColor}>!</text>
+              </box>
+            ) : null}
+            <text fg={muted}>{contextText()}</text>
           </box>
         ) : null}
         {contextText() && diffText() ? <text fg={muted}>{"  "}</text> : null}
@@ -1939,6 +1932,12 @@ export default Plugin.define({
     context.ui.slot({
       append: "prompt.footer",
       render: (props) => <UsageBar context={context} sessionID={props.sessionID} part="rest" />,
+    })
+
+    // Balloon over the "!" context warning, drawn above everything else.
+    context.ui.slot({
+      append: "app",
+      render: () => <ContextTip context={context} />,
     })
 
     // `/claude-usage` opens a native dialog (see claude-usage-panel.tsx).
