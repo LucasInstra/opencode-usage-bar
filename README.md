@@ -7,7 +7,7 @@
 [![opencode](https://img.shields.io/badge/opencode-v2-0f766e)](https://opencode.ai/v2/docs/)
 
 ```
-~/projects/acme-web-app  git:feature/add-search-filters  86%        297.0K (30%)  (+0 -0)  $0.18
+~/projects/acme-web-app:feature/add-search-filters  86%        297.0K (30%)  (+0 -0)  $0.18
 ```
 
 </div>
@@ -145,7 +145,7 @@ feature/add-search-filters  →   feat/add-search-fil…   →   feat/asf   → 
 - The alias level only appears for folders listed in `compact.alias`, e.g. `{ "acme-web-app": "acme" }`
 - Tabs and windows stay in sync with `persist: "file"` (every instance watches the state file and rescans every 2s)
 
-Click the diff numbers to toggle scope: working tree (`(+239 -43)`) vs whole feature (`(+1234 -567 ≡)`), where the feature counts from the merge-base with the default branch (origin/HEAD, else main/master/develop) to the working tree, including branch commits. Falls back to working scope outside git repos. Keyboard: `alt+d`.
+Click the diff numbers to toggle scope: working tree (`(+239 -43)`) vs whole feature (`(+1234 -567 ≡)`), where the feature counts from the merge-base with the base branch (`diff.base` for that repo, else origin/HEAD, else main/master/develop; the remote copy `origin/<base>` is preferred) to the working tree, including branch commits. Falls back to working scope outside git repos. Keyboard: `alt+d`.
 
 ## Organized session titles (recommended pairing)
 
@@ -178,14 +178,16 @@ The "default" column is what the plugin uses when a key is missing or invalid. T
 | `compact.alias` | `{ "folder": "nick" }` | `{}` | nickname per folder name or full path (case-insensitive) |
 | `compact.initials` | `{ from: last \| lastTwo \| whole, min: 1-8 }` | `last`, `3` | initials source and minimum length for one-word names |
 | `compact.pathLevels` | `full`, `short`, `initials`, `alias` | all four | path level order |
-| `compact.branchLevels` | `full`, `short`, `initials`, `hidden` | `full`, `short`, `initials` | branch level order (`hidden` needs `hideMainBranch`) |
-| `compact.hideMainBranch` | boolean | `false` | allow hiding `main`/`master` in the compacted branch |
+| `compact.branchLevels` | `full`, `short`, `initials`, `hidden` | `full`, `short`, `initials`, `hidden` | branch level order (`hidden` needs `hideMainBranch`) |
+| `compact.hideMainBranch` | boolean | `true` | allow hiding `main`/`master` in the compacted branch |
+| `compact.hiddenBranchMarker` | string (up to 3 chars) | `›` | clickable marker shown in place of a hidden branch; clicking it brings the branch back |
 | `compact.hover` | boolean | `true` | brighten on hover |
 | `compact.copy` | boolean | `false` | shift+click copies (OSC 52) |
 | `compact.persist` | `session` \| `file` \| `off` | `session` | remember levels; `file` writes `compact-state.json` and syncs tabs/windows |
 | `compact.keybinds` | `{ path, branch, diff }`, each a key or `null` | `alt+p` / `alt+g` / `alt+d` | keyboard fallbacks (diff toggles working/feature) |
 | `diff.defaultScope` | `working` \| `feature` | `working` | initial diff scope per folder |
-| `diff.marker` | string (up to 3 chars) | `≡` | suffix shown in feature scope (empty disables) |
+| `diff.marker` | string (up to 3 chars) | `≡` | suffix shown in feature scope (empty disables); only shown when the feature count actually succeeded |
+| `diff.base` | `{ "repo or folder or path": "branch" }` | `{}` | feature-scope base branch per repository, matched by remote repo name, folder name or full path (case-insensitive). Unlisted repos use `origin/HEAD`, else `main`/`master`/`develop`. The merge-base uses `origin/<branch>` when it exists, so a stale local branch does not skew the count |
 
 ## Claude usage CLI (`scripts/claude-usage.js`)
 

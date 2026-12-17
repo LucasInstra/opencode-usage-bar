@@ -52,6 +52,7 @@ type Compact = {
   pathLevels: string[]
   branchLevels: string[]
   hideMainBranch: boolean
+  hiddenBranchMarker: string
   hover: boolean
   copy: boolean
   persist: "session" | "file" | "off"
@@ -68,7 +69,7 @@ type Config = {
   percentBias: number
   show: { plan: boolean; context: boolean; path: boolean; branch: boolean; diff: boolean; cost: boolean; reset: boolean }
   compact: Compact
-  diff: { defaultScope: DiffScope; marker: string }
+  diff: { defaultScope: DiffScope; marker: string; base: Record<string, string> }
   contextWarn: { tokens: number; color: string }
 }
 
@@ -87,14 +88,19 @@ const DEFAULT_CONFIG: Config = {
     alias: {},
     initials: { from: "last", min: 3 },
     pathLevels: ["full", "short", "initials", "alias"],
-    branchLevels: ["full", "short", "initials"],
-    hideMainBranch: false,
+    // "hidden" only applies to main/master (hideMainBranch); a "›" marker stays
+    // in its place and clicking it brings the branch back.
+    branchLevels: ["full", "short", "initials", "hidden"],
+    hideMainBranch: true,
+    hiddenBranchMarker: "›",
     hover: true,
     copy: false,
     persist: "session",
     keybinds: { path: "alt+p", branch: "alt+g", diff: "alt+d" },
   },
-  diff: { defaultScope: "working", marker: "≡" },
+  // `base`: feature-scope base branch per repository (remote name, folder name
+  // or full path). Repos not listed use origin/HEAD, else main/master/develop.
+  diff: { defaultScope: "working", marker: "≡", base: {} },
   // Context size that shows the "!" compaction hint; 0 turns it off. Empty
   // color = the theme border color, the same one the balloon border uses.
   contextWarn: { tokens: 300_000, color: "" },
@@ -120,7 +126,7 @@ function normalizeConfig(parsed: any): Config {
       branchLevels: [...DEFAULT_CONFIG.compact.branchLevels],
       keybinds: { ...DEFAULT_CONFIG.compact.keybinds },
     },
-    diff: { ...DEFAULT_CONFIG.diff },
+    diff: { ...DEFAULT_CONFIG.diff, base: {} },
     contextWarn: { ...DEFAULT_CONFIG.contextWarn },
   }
   const src = parsed ?? {}
@@ -179,6 +185,8 @@ function normalizeConfig(parsed: any): Config {
     if (levels.length > 0) cfg.compact.branchLevels = levels
   }
   if (typeof compact.hideMainBranch === "boolean") cfg.compact.hideMainBranch = compact.hideMainBranch
+  if (typeof compact.hiddenBranchMarker === "string" && compact.hiddenBranchMarker.trim())
+    cfg.compact.hiddenBranchMarker = compact.hiddenBranchMarker.trim().slice(0, 3)
   if (typeof compact.hover === "boolean") cfg.compact.hover = compact.hover
   if (typeof compact.copy === "boolean") cfg.compact.copy = compact.copy
   if (compact.persist === "session" || compact.persist === "file" || compact.persist === "off") cfg.compact.persist = compact.persist
@@ -189,6 +197,11 @@ function normalizeConfig(parsed: any): Config {
   const diffCfg = src.diff ?? {}
   if (diffCfg.defaultScope === "working" || diffCfg.defaultScope === "feature") cfg.diff.defaultScope = diffCfg.defaultScope
   if (typeof diffCfg.marker === "string") cfg.diff.marker = diffCfg.marker.trim().slice(0, 3)
+  if (diffCfg.base && typeof diffCfg.base === "object" && !Array.isArray(diffCfg.base)) {
+    for (const [key, value] of Object.entries(diffCfg.base)) {
+      if (typeof value === "string" && value.trim()) cfg.diff.base[key] = value.trim()
+    }
+  }
   const cw = src.contextWarn ?? {}
   const cwTokens = Number(cw.tokens)
   if (Number.isFinite(cwTokens) && cwTokens >= 0) cfg.contextWarn.tokens = Math.trunc(cwTokens)
@@ -489,8 +502,13 @@ function lastSegment(display: string): string {
   return segs[segs.length - 1] ?? display
 }
 
+// Words split on separators and on camelCase humps (pocHttpRemote -> poc, Http, Remote).
 function wordsOf(s: string): string[] {
-  return s.split(/[.\-_\s]+/).filter(Boolean)
+  return s
+    .replace(/([a-z0-9])([A-Z])/g, "$1 $2")
+    .replace(/([A-Z]+)([A-Z][a-z])/g, "$1 $2")
+    .split(/[.\-_\s]+/)
+    .filter(Boolean)
 }
 
 function initialsOf(s: string, min = 3): string {
@@ -516,24 +534,47 @@ function aliasFor(dir: string, display: string, alias: Record<string, string>): 
   return null
 }
 
-function branchShort(b: string, max = 20): string {
-  if (b.length <= max) return b
+// Only well-known long prefixes are shortened; anything else (a user name,
+// "release", "hotfix") stays whole instead of being cut to 4 letters.
+const BRANCH_PREFIX_SHORT: Record<string, string> = { feature: "feat", features: "feat", bugfix: "fix" }
+
+// Prefix segments (all but the last) with known prefixes shortened.
+function branchParts(b: string): { prefix: string; name: string } {
   const segs = b.split(/[\\/]+/).filter(Boolean)
-  if (segs.length >= 2) {
-    const head = segs[0].slice(0, 4)
-    const rest = segs.slice(1).join("-")
-    return `${head}/${rest.slice(0, Math.max(1, max - head.length - 2))}\u2026`
+  const name = segs.pop() ?? b
+  const prefix = segs.map((s) => BRANCH_PREFIX_SHORT[s.toLowerCase()] ?? s).join("/")
+  return { prefix, name }
+}
+
+// Cuts `text` to at most `room` characters at a word boundary (separator or
+// camelCase hump), never in the middle of a word, and appends an ellipsis.
+function cutAtWord(text: string, room: number): string {
+  if (text.length <= room) return text
+  let cut = 0
+  for (let i = 1; i < text.length && i <= room - 1; i++) {
+    const prev = text[i - 1]
+    const ch = text[i]
+    if (/[.\-_\s]/.test(ch)) cut = i
+    else if (/[a-z0-9]/.test(prev) && /[A-Z]/.test(ch)) cut = i
   }
-  return b.slice(0, max - 1) + "\u2026"
+  // A single word longer than the room: keep the word start rather than nothing.
+  if (cut === 0) cut = Math.max(1, room - 1)
+  return text.slice(0, cut) + "…"
+}
+
+function branchShort(b: string, max = 20): string {
+  const { prefix, name } = branchParts(b)
+  const head = prefix ? `${prefix}/` : ""
+  if (head.length + name.length <= max) return head + name
+  return head + cutAtWord(name, Math.max(4, max - head.length))
 }
 
 function branchInitials(b: string): string {
-  const segs = b.split(/[\\/]+/).filter(Boolean)
-  if (segs.length === 0) return b
-  const head = segs[0].slice(0, 4)
-  const rest = segs.slice(1).join("-")
-  const ini = wordsOf(rest).map((w) => w[0]).join("")
-  return ini ? `${head}/${ini}` : head
+  const { prefix, name } = branchParts(b)
+  const ws = wordsOf(name)
+  // Version-like names (2.3) stay whole: their initials would be meaningless.
+  const ini = ws.length > 1 && /[a-z]/i.test(name) ? ws.map((w) => w[0]).join("") : name
+  return prefix ? `${prefix}/${ini}` : ini
 }
 
 const isMainBranch = (b: string) => b === "main" || b === "master"
@@ -641,7 +682,7 @@ function cycleFromKey(kind: "path" | "branch" | "diff"): void {
     saveCompactState()
     setCompactTick((t) => t + 1)
   } else if (lastBranch) {
-    cycleLevel(branchLevelIndex, lastBranch, branchLevelsFor(lastBranch), 1)
+    cycleLevel(branchLevelIndex, lastDir, branchLevelsFor(lastBranch), 1)
   }
 }
 
@@ -849,23 +890,44 @@ function gitNumstat(dir: string, ref = "HEAD"): Promise<{ add: number; del: numb
   )
 }
 
-// Base da feature: merge-base com a branch padrão (origin/HEAD, senão main/master/develop).
-async function gitBaseCommit(dir: string): Promise<string | null> {
-  let base: string | null = null
-  const headRef = await runGit(dir, ["symbolic-ref", "refs/remotes/origin/HEAD"])
-  const m = headRef?.trim().match(/^refs\/remotes\/origin\/(.+)$/)
-  if (m) base = m[1]
-  if (!base) {
-    for (const candidate of ["main", "master", "develop"]) {
-      const ok = await runGit(dir, ["rev-parse", "--verify", "--quiet", `refs/heads/${candidate}`])
-      if (ok !== null) {
-        base = candidate
-        break
-      }
+// Base branch name for the feature scope: `diff.base` override for this repo
+// (remote name, folder name or full path, case-insensitive), else origin/HEAD,
+// else the first local main/master/develop.
+async function gitBaseBranch(dir: string): Promise<string | null> {
+  const overrides = CONFIG.diff.base
+  if (Object.keys(overrides).length > 0) {
+    const norm = (s: string) => s.replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase()
+    const url = ((await runGit(dir, ["remote", "get-url", "origin"])) ?? "").trim()
+    const repo = url ? url.replace(/\.git$/i, "").split(/[\\/:]/).filter(Boolean).pop() ?? "" : ""
+    const folder = norm(dir).split("/").pop() ?? ""
+    for (const [key, value] of Object.entries(overrides)) {
+      const k = norm(key)
+      if (k === norm(dir) || (repo && k === repo.toLowerCase()) || k === folder) return value
     }
   }
+  const headRef = await runGit(dir, ["symbolic-ref", "refs/remotes/origin/HEAD"])
+  const m = headRef?.trim().match(/^refs\/remotes\/origin\/(.+)$/)
+  if (m) return m[1]
+  for (const candidate of ["main", "master", "develop"]) {
+    if ((await runGit(dir, ["rev-parse", "--verify", "--quiet", `refs/heads/${candidate}`])) !== null) return candidate
+  }
+  return null
+}
+
+// Merge-base with the base branch. Prefers the remote copy (origin/<base>), so a
+// stale local branch does not skew the count; falls back to the local branch.
+async function gitBaseCommit(dir: string): Promise<string | null> {
+  const base = await gitBaseBranch(dir)
   if (!base) return null
-  const sha = ((await runGit(dir, ["merge-base", "HEAD", base])) ?? "").trim()
+  let ref: string | null = null
+  for (const candidate of [`refs/remotes/origin/${base}`, `refs/heads/${base}`]) {
+    if ((await runGit(dir, ["rev-parse", "--verify", "--quiet", candidate])) !== null) {
+      ref = candidate
+      break
+    }
+  }
+  if (!ref) return null
+  const sha = ((await runGit(dir, ["merge-base", "HEAD", ref])) ?? "").trim()
   return /^[0-9a-f]{40}$/.test(sha) ? sha : null
 }
 
@@ -943,7 +1005,9 @@ function UsageBar(props: { context: any; sessionID: string; part: "plan" | "rest
   const [claude, setClaude] = createSignal<ClaudeUsage | null>(null)
   const [lastGood, setLastGood] = createSignal<{ percent: number; at: number } | null>(null)
   const [meters, setMeters] = createSignal<any[]>([])
-  const [diff, setDiff] = createSignal<{ add: number; del: number } | null>(null)
+  // `scope` is what was actually computed, not what was requested: a failed
+  // feature count falls back to the working tree and must not show the marker.
+  const [diff, setDiff] = createSignal<{ add: number; del: number; scope: DiffScope } | null>(null)
   const [now, setNow] = createSignal(Date.now())
   let lastFetch = 0
   let lastModelKey = ""
@@ -1299,19 +1363,19 @@ function UsageBar(props: { context: any; sessionID: string; part: "plan" | "rest
     return { percent, cost }
   }
 
-  async function computeDiff(): Promise<{ add: number; del: number } | null> {
+  async function computeDiff(): Promise<{ add: number; del: number; scope: DiffScope } | null> {
     const dir = location()?.directory
     if (!dir) return null
     const scope = diffScopeIndex.get(dir) ?? CONFIG.diff.defaultScope
     // Feature inteira (merge-base -> working tree), quando selecionada no clique.
     if (scope === "feature") {
       const feat = await deadline(gitFeatureTotals(dir), 20_000)
-      if (feat) return feat
+      if (feat) return { ...feat, scope: "feature" }
     }
     // 1) git direto: respeita a config do repo (a API do host força core.autocrlf=false
     //    e infla as contagens em worktrees CRLF no Windows — bug upstream).
     const viaGit = await deadline(gitDiffTotals(dir), 15_000)
-    if (viaGit) return viaGit
+    if (viaGit) return { ...viaGit, scope: "working" }
     // 2) fallback: API do host (sem git disponível, repo hg etc.)
     try {
       const res = await deadline(Promise.resolve(client.vcs.status({ location: { directory: dir } })), 15_000)
@@ -1323,7 +1387,7 @@ function UsageBar(props: { context: any; sessionID: string; part: "plan" | "rest
         add += Number(r?.additions ?? 0)
         del += Number(r?.deletions ?? 0)
       }
-      return { add, del }
+      return { add, del, scope: "working" }
     } catch {
       return null
     }
@@ -1505,8 +1569,12 @@ function UsageBar(props: { context: any; sessionID: string; part: "plan" | "rest
     const b = branch()
     if (!b) return null
     const levels = branchLevelsFor(b)
-    return branchLevelText(currentLevel(branchLevelIndex, b, levels), b)
+    // Level is kept per repo, so a new branch keeps the chosen form.
+    return branchLevelText(currentLevel(branchLevelIndex, (dirKey() || b), levels), b)
   })
+
+  // Branch on the "hidden" level: a clickable marker stands in for it.
+  const branchHidden = createMemo(() => !!CONFIG.show.branch && !!branch() && branchText() === "")
 
   // Official fetch failed (source auto/official): the number becomes a clickable "!".
   // No credential at all is not a failure: keep the documented fallback (~NN%).
@@ -1563,9 +1631,9 @@ function UsageBar(props: { context: any; sessionID: string; part: "plan" | "rest
     const b = branch()
     if (!b || CONFIG.compact.click === "off") return
     const levels = branchLevelsFor(b)
-    if (e?.modifiers?.alt) cycleLevel(branchLevelIndex, b, levels, -1)
+    if (e?.modifiers?.alt) cycleLevel(branchLevelIndex, (dirKey() || b), levels, -1)
     else if (e?.modifiers?.shift && CONFIG.compact.copy) copyText(b)
-    else cycleLevel(branchLevelIndex, b, levels, 1)
+    else cycleLevel(branchLevelIndex, (dirKey() || b), levels, 1)
   }
 
   // ---------------------------------------------------------------- diff scope (clique)
@@ -1756,7 +1824,7 @@ function UsageBar(props: { context: any; sessionID: string; part: "plan" | "rest
   const diffText = createMemo(() => {
     if (!CONFIG.show.diff || !diff()) return null
     const d = diff()!
-    const marker = diffScope() === "feature" && CONFIG.diff.marker ? ` ${CONFIG.diff.marker}` : ""
+    const marker = d.scope === "feature" && CONFIG.diff.marker ? ` ${CONFIG.diff.marker}` : ""
     return `(+${d.add} -${d.del}${marker})`
   })
 
@@ -1816,17 +1884,27 @@ function UsageBar(props: { context: any; sessionID: string; part: "plan" | "rest
               <text fg={hot("path")}>{pathText()}</text>
             </box>
           ) : null}
-          {pathText() && branchText() ? <text fg={muted}>{"  "}</text> : null}
+          {/* Same "folder:branch" shape as the native footer, without a "git:" label. */}
+          {pathText() && branchText() ? <text fg={muted}>:</text> : null}
           {branchText() ? (
             <box
               onMouseOver={() => CONFIG.compact.hover && setHover("branch")}
               onMouseOut={() => hover() === "branch" && setHover(null)}
               onMouseUp={clickBranch}
             >
-              <text fg={hot("branch")}>{`git:${branchText()}`}</text>
+              <text fg={hot("branch")}>{branchText()}</text>
             </box>
           ) : null}
-          {(pathText() || branchText()) && planText() ? <text fg={muted}>{"  "}</text> : null}
+          {branchHidden() ? (
+            <box
+              onMouseOver={() => CONFIG.compact.hover && setHover("branch")}
+              onMouseOut={() => hover() === "branch" && setHover(null)}
+              onMouseUp={clickBranch}
+            >
+              <text fg={hover() === "branch" ? hot("branch") : muted}>{CONFIG.compact.hiddenBranchMarker}</text>
+            </box>
+          ) : null}
+          {(pathText() || branchText() || branchHidden()) && planText() ? <text fg={muted}>{"  "}</text> : null}
           {planText() ? (
             planFailed() ? (
               <box
