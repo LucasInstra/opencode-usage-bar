@@ -67,6 +67,7 @@ type Config = {
   show: { plan: boolean; context: boolean; path: boolean; branch: boolean; diff: boolean; cost: boolean; reset: boolean }
   compact: Compact
   diff: { defaultScope: DiffScope; marker: string }
+  contextWarn: { tokens: number; color: string }
 }
 
 const DEFAULT_CONFIG: Config = {
@@ -92,6 +93,9 @@ const DEFAULT_CONFIG: Config = {
     keybinds: { path: "alt+p", branch: "alt+g", diff: "alt+d" },
   },
   diff: { defaultScope: "working", marker: "≡" },
+  // Context size that shows the "(!)" compaction hint; 0 turns it off. The
+  // color is a muted amber on purpose: visible next to the gray, not alarming.
+  contextWarn: { tokens: 300_000, color: "#b39b6e" },
 }
 
 const SOURCES: Source[] = ["auto", "official", "console", "local"]
@@ -115,6 +119,7 @@ function normalizeConfig(parsed: any): Config {
       keybinds: { ...DEFAULT_CONFIG.compact.keybinds },
     },
     diff: { ...DEFAULT_CONFIG.diff },
+    contextWarn: { ...DEFAULT_CONFIG.contextWarn },
   }
   const src = parsed ?? {}
   if (src.plan === "go" || src.plan === "go_plus") cfg.plan = src.plan
@@ -182,6 +187,10 @@ function normalizeConfig(parsed: any): Config {
   const diffCfg = src.diff ?? {}
   if (diffCfg.defaultScope === "working" || diffCfg.defaultScope === "feature") cfg.diff.defaultScope = diffCfg.defaultScope
   if (typeof diffCfg.marker === "string") cfg.diff.marker = diffCfg.marker.trim().slice(0, 3)
+  const cw = src.contextWarn ?? {}
+  const cwTokens = Number(cw.tokens)
+  if (Number.isFinite(cwTokens) && cwTokens >= 0) cfg.contextWarn.tokens = Math.trunc(cwTokens)
+  if (typeof cw.color === "string" && /^#[0-9a-fA-F]{6}$/.test(cw.color)) cfg.contextWarn.color = cw.color
   return cfg
 }
 
@@ -922,7 +931,7 @@ function UsageBar(props: { context: any; sessionID: string; part: "plan" | "rest
   const muted = pick(theme, "text.muted", "#8f8f8f")
   const bright = pick(theme, "text.default", pick(theme, "text.primary", pick(theme, "text.normal", "#d0d0d0")))
   const danger = pick(theme, "error", "#f38b8b")
-  const [hover, setHover] = createSignal<"path" | "branch" | "diff" | "plan" | "cost" | null>(null)
+  const [hover, setHover] = createSignal<"path" | "branch" | "diff" | "plan" | "cost" | "context" | null>(null)
 
   const [official, setOfficial] = createSignal<OfficialUsage | null>(null)
   const [officialError, setOfficialError] = createSignal<{ failure: OfficialFailure; at: number } | null>(null)
@@ -986,14 +995,19 @@ function UsageBar(props: { context: any; sessionID: string; part: "plan" | "rest
     const tokens = (tk.input ?? 0) + (tk.output ?? 0) + (tk.reasoning ?? 0) + (tk.cache?.read ?? 0) + (tk.cache?.write ?? 0)
     if (tokens <= 0) return null
     let pct: number | undefined
+    let limit: number | undefined
     try {
       const models = ctx.data.location.model.list(session()?.location) ?? []
       const info = models.find((x: any) => sameModel(last.model, x))
-      if (info?.limit?.context) pct = Math.round((tokens / info.limit.context) * 100)
+      if (info?.limit?.context) {
+        limit = info.limit.context
+        pct = Math.round((tokens / info.limit.context) * 100)
+      }
     } catch {
       pct = undefined
     }
-    return { tokens, pct }
+    const modelID = last.model?.id ?? last.model?.modelID ?? null
+    return { tokens, pct, limit, modelID, tk }
   })
 
   const planPct = createMemo(() => {
@@ -1705,6 +1719,44 @@ function UsageBar(props: { context: any; sessionID: string; part: "plan" | "rest
     }
   }
 
+  const contextWarnOn = createMemo(() => {
+    const c = context()
+    const limit = CONFIG.contextWarn.tokens
+    return !!c && limit > 0 && c.tokens >= limit
+  })
+
+  // Click on the context size: explains it and when to compact or hand off.
+  function clickContext(e: any) {
+    if (!isLeftClick(e)) return
+    e?.stopPropagation?.()
+    const c = context()
+    if (!c) return
+    const lines = [`Context: ${fmtTokens(c.tokens)}${c.pct !== undefined ? ` (${c.pct}% of the window)` : ""}`]
+    if (c.limit) lines.push(`Window: ${fmtTokens(c.limit)}`)
+    if (c.modelID) lines.push(`Model: ${c.modelID}`)
+    const tk = c.tk ?? {}
+    lines.push(
+      `Last step: input ${fmtTokens(tk.input ?? 0)}, cache read ${fmtTokens(tk.cache?.read ?? 0)}, ` +
+        `cache write ${fmtTokens(tk.cache?.write ?? 0)}, output ${fmtTokens((tk.output ?? 0) + (tk.reasoning ?? 0))}`,
+    )
+    const limit = CONFIG.contextWarn.tokens
+    if (limit > 0) {
+      lines.push(
+        contextWarnOn()
+          ? `Above ${fmtTokens(limit)}: early instructions get less attention and each reply costs more.`
+          : `Hint threshold: ${fmtTokens(limit)}`,
+      )
+    }
+    lines.push("")
+    lines.push("Tip: same task, use /compact; new stage or another task, use /handoff and continue in /new.")
+    const message = lines.join("\n")
+    try {
+      void ctx.ui.dialog.alert({ title: "usage-bar: context", message })
+    } catch {
+      ctx.ui.toast.show({ message })
+    }
+  }
+
   const contextText = createMemo(() => {
     if (!CONFIG.show.context || !context()) return null
     const c = context()!
@@ -1816,7 +1868,17 @@ function UsageBar(props: { context: any; sessionID: string; part: "plan" | "rest
   return (
     <ErrorBoundary fallback={<text fg={muted} />}>
       <box flexDirection="row">
-        {contextText() ? <text fg={muted}>{contextText()}</text> : null}
+        {contextText() ? (
+          <box
+            flexDirection="row"
+            onMouseOver={() => CONFIG.compact.hover && setHover("context")}
+            onMouseOut={() => hover() === "context" && setHover(null)}
+            onMouseUp={clickContext}
+          >
+            <text fg={hover() === "context" && CONFIG.compact.hover ? bright : muted}>{contextText()}</text>
+            {contextWarnOn() ? <text fg={CONFIG.contextWarn.color}>{" (!)"}</text> : null}
+          </box>
+        ) : null}
         {contextText() && diffText() ? <text fg={muted}>{"  "}</text> : null}
         {diffText() ? (
           <box
