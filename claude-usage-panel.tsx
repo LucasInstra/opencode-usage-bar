@@ -37,7 +37,7 @@ export type Line = Segment[]
 
 // Accepts both shapes: a plain color string (older hosts) or an RGBA value, which is
 // what the 2.4 theme resolves tokens to. Both are valid `fg`/`backgroundColor`.
-function pick(theme: any, path: string, fallback: any): any {
+export function pick(theme: any, path: string, fallback: any): any {
   try {
     let cur = theme
     for (const key of path.split(".")) cur = cur?.[key]
@@ -80,13 +80,13 @@ export function durationText(ms: number): string {
   return parts.join(" ")
 }
 
-function clip(text: string, max: number): string {
+export function clip(text: string, max: number): string {
   const chars = Array.from(text)
   if (chars.length <= max) return text
   return chars.slice(0, Math.max(0, max - 3)).join("") + "..."
 }
 
-function bar(pct: number, width: number) {
+export function bar(pct: number, width: number) {
   const value = Math.max(0, Math.min(100, Math.round(pct)))
   const filled = Math.round((value / 100) * width)
   return { filled: "█".repeat(filled), empty: "░".repeat(width - filled) }
@@ -98,11 +98,37 @@ function pctRole(pct: number): Role {
   return "text"
 }
 
+// Theme role palette shared by the usage dialogs.
+export function themeColors(theme: any): Record<Role, any> {
+  const textBase = pick(theme, "text.base", "#e6e6e6")
+  return {
+    title: textBase,
+    heading: textBase,
+    muted: pick(theme, "text.muted", "#8f8f8f"),
+    text: textBase,
+    // Near the limit the percentage shifts to the theme's soft accent step, then to
+    // the theme error color. Both come from the active theme, not fixed hex values.
+    warn: hueStep(theme, "interactive", 200) ?? pick(theme, "text.feedback.warning.base", "#e5c07b"),
+    danger: pick(theme, "text.feedback.error.base", "#f38b8b"),
+    // Forecast line roles: orange, white, red and the muted gray above.
+    // Orange comes from the theme accent family (orng points `accent`/`neutral`
+    // at gray, `interactive` is the real accent), then the warning token.
+    accent:
+      hueStep(theme, "interactive", 400) ??
+      hueStep(theme, "orange", 400) ??
+      pick(theme, "text.feedback.warning.base", "#e0a458"),
+    plain: pick(theme, "text.base", "#ffffff"),
+    alert: pick(theme, "text.feedback.error.base", hueStep(theme, "red", 400) ?? "#f38b8b"),
+    fill: textBase,
+    empty: grayStep(theme, 400) ?? "#474747",
+  }
+}
+
 export function lineWidth(line: Line): number {
   return line.reduce((sum, seg) => sum + Array.from(seg.t).length, 0)
 }
 
-function fitLine(line: Line, width: number): Line {
+export function fitLine(line: Line, width: number): Line {
   const total = lineWidth(line)
   if (total === width) return line
   if (total < width) return [...line, { t: " ".repeat(width - total), role: "muted" }]
@@ -231,6 +257,17 @@ export function openClaudeUsage(ctx: any, sessionID: string): void {
   ctx.ui.dialog.show(() => <ClaudeUsageDialog context={ctx} sessionID={sessionID} />)
   // `show` resets the presentation, so `set` must come after it.
   ctx.ui.dialog.set({ size: "medium", centered: true })
+  // A leftover selection makes the host backdrop swallow the first outside
+  // click to clear it; start the dialog with none so one click closes it.
+  clearSelection(ctx)
+}
+
+export function clearSelection(ctx: any): void {
+  try {
+    ;(ctx.renderer as any)?.clearSelection?.()
+  } catch {
+    // older hosts without clearSelection: the host fallback still applies
+  }
 }
 
 export function ClaudeUsageDialog(props: { context: any; sessionID: string }) {
@@ -238,28 +275,7 @@ export function ClaudeUsageDialog(props: { context: any; sessionID: string }) {
   const theme = ctx.theme
   // Theme tokens resolve to RGBA on 2.4 and to strings on older hosts; both are valid
   // colors for `fg`/`backgroundColor`. Paths below match the 2.4 theme schema.
-  const textBase = pick(theme, "text.base", "#e6e6e6")
-  const colors: Record<Role, any> = {
-    title: textBase,
-    heading: textBase,
-    muted: pick(theme, "text.muted", "#8f8f8f"),
-    text: textBase,
-    // Near the limit the percentage shifts to the theme's soft accent step, then to
-    // the theme error color. Both come from the active theme, not fixed hex values.
-    warn: hueStep(theme, "interactive", 200) ?? pick(theme, "text.feedback.warning.base", "#e5c07b"),
-    danger: pick(theme, "text.feedback.error.base", "#f38b8b"),
-    // Forecast line roles: orange, white, red and the muted gray above.
-    // Orange comes from the theme accent family (orng points `accent`/`neutral`
-    // at gray, `interactive` is the real accent), then the warning token.
-    accent:
-      hueStep(theme, "interactive", 400) ??
-      hueStep(theme, "orange", 400) ??
-      pick(theme, "text.feedback.warning.base", "#e0a458"),
-    plain: pick(theme, "text.base", "#ffffff"),
-    alert: pick(theme, "text.feedback.error.base", hueStep(theme, "red", 400) ?? "#f38b8b"),
-    fill: textBase,
-    empty: grayStep(theme, 400) ?? "#474747",
-  }
+  const colors = themeColors(theme)
   const read = () => readClaudeUsage({ daily: false })
   const [data, setData] = createSignal(read())
   const [now, setNow] = createSignal(Date.now())
@@ -319,7 +335,7 @@ export function ClaudeUsageDialog(props: { context: any; sessionID: string }) {
   const success = pick(theme, "text.feedback.success.base", "#7fd18b")
 
   return (
-    <box flexDirection="column" width="100%">
+    <box flexDirection="column" width="100%" onMouseUp={() => clearSelection(ctx)}>
       <box flexDirection="row" width="100%" paddingLeft={2} paddingRight={2} paddingBottom={1}>
         <text fg={colors.title}><b>{title()}</b></text>
         <box flexGrow={1} />

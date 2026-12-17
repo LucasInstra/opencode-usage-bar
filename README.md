@@ -22,7 +22,7 @@ The "how much of my plan did I burn?" number lives on the website, and the defau
 |---|---|---|
 | Left | Folder | session directory, `~` for the home dir |
 | Left | Git branch | VCS info for the session location |
-| Left | **Plan usage %** | Go plans: official API `GET /zen/go/v1/usage` (monthly window) |
+| Left | **Plan usage %** | Go plans: official API `GET /zen/go/v1/usage` (monthly window); click it for the monthly forecast |
 | Right | Context | last assistant message tokens ÷ model context limit |
 | Right | Git diff | `(+additions -deletions)`; click toggles working tree vs whole feature (merge-base → worktree). Computed via `git` directly (the host API forces `core.autocrlf=false`, which inflates counts on CRLF worktrees) |
 | Right | Session cost | summed across the session family (session + subagents). Claude models via `claude-agent`: replaced by the subscription windows (`5h 74% · 7d 44%`) |
@@ -49,6 +49,21 @@ The footer picks the provider from the session's own message stream: the newest 
 Run `/claude-usage` for a dialog with both windows, their resets, and the current session's context and token use.
 
 Set `source: "local"` to opt out and keep the local estimate instead.
+
+## Go monthly plan dialog
+
+Click the plan percentage on the left of the bar while the official value is available to open a centered dialog with:
+
+- **Monthly limit**: `Resets in 19 days 4h` on the left and `17% used` on the right, plus the full-width bar filled to the used percentage.
+- **Forecast line**: linear projection of the official percentage to the end of the monthly cycle, using the part of the window that elapsed when the snapshot was fetched:
+
+  - `On this pace, you'd finish the month at ~49%`, in white (`plain`)
+  - `On this pace, you'd use ~155% for the month, running out 12d before the reset`, in orange (`accent`)
+  - `Monthly limit reached, resets in 2d`, in red (`alert`)
+  - `Too early in the month to estimate` while less than 4% of the window has elapsed, in gray (`muted`)
+- **Last final answer**: cost spent by the current session to reach the last completed final answer, such as `deepseek-v4.1-flash · ~$0.0107 · 8 steps · 5m ago`. It sums every assistant step after the last user message up to the reply with `finish: "stop"`. Go sessions record `0` in the message cost, so the steps are priced from the catalog like the footer estimate (`~`); recorded costs are used directly. `*` marks a model missing from the catalog. Hidden until the session has a completed final answer.
+
+The period length is derived from the official `resetsAt` (same UTC day/time one calendar month earlier, clamped for short months), so no key or extra endpoint is needed. The countdown and time since the last fetch refresh every second while the dialog is open, and the percentage follows the footer's next official refresh. `c` or `copy usage` copies the summary (OSC 52); `x` or `esc` closes it. The fallback `~NN%` (no official value) is not clickable.
 
 ## `/claude-usage`
 
@@ -185,7 +200,7 @@ The database defaults to `~/.local/share/opencode/opencode.db`; set `OPENCODE_DB
 
 ## How it works
 
-`index.ts` is a no-op server entry so OpenCode discovers the plugin (TUI plugins need one). `tui.tsx` is the footer UI: it claims `prepend`/`append` on the `prompt.footer` slot, fetches the official usage on a `refreshSeconds` interval, and reacts to session/model/folder changes. `claude-usage-panel.tsx` renders the `/claude-usage` overlay from the `app` slot.
+`index.ts` is a no-op server entry so OpenCode discovers the plugin (TUI plugins need one). `tui.tsx` is the footer UI: it claims `prepend`/`append` on the `prompt.footer` slot, fetches the official usage on a `refreshSeconds` interval, and reacts to session/model/folder changes. `claude-usage-panel.tsx` renders the `/claude-usage` overlay from the `app` slot; `go-usage-panel.tsx` renders the monthly Go dialog and `scripts/go-usage.js` computes the monthly window and forecast.
 
 ### Session cost
 
@@ -208,5 +223,5 @@ bun build tui.tsx --target bun --outfile /tmp/usage-bar.js --external solid-js -
 Tests extract the real helpers from `tui.tsx` (cost pricing and the Claude rate limit reader):
 
 ```sh
-node --test test/cost.test.mjs test/claude-usage.test.mjs
+node --test test/cost.test.mjs test/claude-usage.test.mjs test/go-usage.test.mjs
 ```

@@ -10,6 +10,7 @@ import { readFileSync, watch, writeFileSync } from "node:fs"
 import { homedir } from "node:os"
 import { join } from "node:path"
 import { openClaudeUsage } from "./claude-usage-panel"
+import { openGoUsage, type GoUsageView, type LastAnswerView } from "./go-usage-panel"
 import { readClaudeUsage } from "./scripts/claude-usage.js"
 // ---------------------------------------------------------------- limit tables
 // Monthly limits (US$) per model, used only by the local estimate (console/local).
@@ -693,7 +694,7 @@ function deadline<T>(promise: Promise<T>, ms: number): Promise<T | null> {
 }
 
 // uso OFICIAL do plano Go (rolling/semanal/mensal), direto da API da Go
-type OfficialUsage = { percent: number; resetsAt: number | null }
+type OfficialUsage = { percent: number; resetsAt: number | null; fetchedAt: number }
 type OfficialFailure = { reason: string; status?: number; noKey?: boolean }
 async function fetchOfficialUsage(): Promise<{ ok: true; usage: OfficialUsage } | ({ ok: false } & OfficialFailure)> {
   if (!getConsoleKey()) {
@@ -705,8 +706,9 @@ async function fetchOfficialUsage(): Promise<{ ok: true; usage: OfficialUsage } 
   if (!monthly || typeof monthly.percent !== "number" || !Number.isFinite(monthly.percent)) {
     return { ok: false, reason: "response has no usage.monthly.percent" }
   }
+  const fetchedAt = Date.now()
   const parsed = monthly.resetsAt ? Date.parse(monthly.resetsAt) : NaN
-  return { ok: true, usage: { percent: monthly.percent, resetsAt: Number.isFinite(parsed) ? parsed : null } }
+  return { ok: true, usage: { percent: monthly.percent, resetsAt: Number.isFinite(parsed) ? parsed : null, fetchedAt } }
 }
 
 // uso da assinatura Claude (provider claude-agent). O stream do Claude Code
@@ -1357,7 +1359,7 @@ function UsageBar(props: { context: any; sessionID: string; part: "plan" | "rest
               officialOk = true
               setOfficial(r.usage)
               setOfficialError(null)
-              setLastGood({ percent: r.usage.percent, at: Date.now() })
+              setLastGood({ percent: r.usage.percent, at: r.usage.fetchedAt })
               setMeters([])
             } else {
               setOfficial(null)
@@ -1582,6 +1584,96 @@ function UsageBar(props: { context: any; sessionID: string; part: "plan" | "rest
     openClaudeUsage(ctx, props.sessionID)
   }
 
+  // Cost of the turn that produced the last completed final answer in this
+  // session: every assistant step after the last user message up to the final
+  // `finish: "stop"` reply. Recorded cost wins when present; Go sessions record
+  // 0, so those steps are priced from the catalog like the footer estimate.
+  function lastFinalAnswerUsage(sessionID: string, loc: any): LastAnswerView | null {
+    let msgs: any[] = []
+    try {
+      msgs = ctx.data.session.message.list(sessionID) ?? []
+    } catch {
+      return null
+    }
+    let finalIdx = -1
+    for (let i = msgs.length - 1; i >= 0; i--) {
+      const m = msgs[i]
+      if (m?.type === "assistant" && m.finish === "stop" && m.tokens) {
+        finalIdx = i
+        break
+      }
+    }
+    if (finalIdx < 0) return null
+    let startIdx = 0
+    for (let i = finalIdx - 1; i >= 0; i--) {
+      if (msgs[i]?.type === "user") {
+        startIdx = i + 1
+        break
+      }
+    }
+    let models: any[] = []
+    try {
+      models = ctx.data.location.model.list(loc) ?? []
+    } catch {
+      models = []
+    }
+    let cost = 0
+    let estimated = false
+    let unknown = false
+    let steps = 0
+    for (let i = startIdx; i <= finalIdx; i++) {
+      const m = msgs[i]
+      if (m?.type !== "assistant" || !m.tokens) continue
+      steps++
+      const real = typeof m.cost === "number" && Number.isFinite(m.cost) && m.cost > 0 ? m.cost : null
+      if (real !== null) {
+        cost += real
+        continue
+      }
+      estimated = true
+      const info = models.find((x: any) => sameModel(m.model, x))
+      if (!info) {
+        unknown = true
+        continue
+      }
+      cost += pricedCost(m.tokens, info)
+    }
+    if (steps === 0) return null
+    const final = msgs[finalIdx]
+    const atRaw = typeof final.time === "number" ? final.time : Number(final.time?.completed ?? final.time?.created ?? 0)
+    return {
+      cost,
+      estimated,
+      unknown,
+      steps,
+      model: final.model?.id ?? final.model?.modelID ?? null,
+      at: Number.isFinite(atRaw) && atRaw > 0 ? atRaw : null,
+    }
+  }
+
+  // Monthly plan dialog: reads the live official signal so it keeps updating
+  // while the footer refresh timer runs.
+  function goUsageView(): GoUsageView | null {
+    const o = official()
+    if (!o) return null
+    return {
+      plan: CONFIG.plan === "go_plus" ? "Go Plus" : "Go",
+      percent: o.percent,
+      bias: CONFIG.percentBias || 0,
+      resetsAt: o.resetsAt,
+      sampledAt: o.fetchedAt,
+      lastAnswer: lastFinalAnswerUsage(props.sessionID, location()),
+    }
+  }
+
+  function clickGoUsage(e: any) {
+    if (!isLeftClick(e)) return
+    e?.stopPropagation?.()
+    const initial = goUsageView()
+    if (!initial) return
+    openGoUsage(ctx, goUsageView, initial)
+  }
+
   // Click on "!": explains why the official % stopped updating.
   function clickPlanError(e: any) {
     if (!isLeftClick(e)) return
@@ -1701,6 +1793,14 @@ function UsageBar(props: { context: any; sessionID: string; part: "plan" | "rest
                 onMouseUp={clickPlanError}
               >
                 <text fg={hover() === "plan" && CONFIG.compact.hover ? bright : danger}>{planText()}</text>
+              </box>
+            ) : official() ? (
+              <box
+                onMouseOver={() => CONFIG.compact.hover && setHover("plan")}
+                onMouseOut={() => hover() === "plan" && setHover(null)}
+                onMouseUp={clickGoUsage}
+              >
+                <text fg={hover() === "plan" && CONFIG.compact.hover ? bright : muted}>{planText()}</text>
               </box>
             ) : (
               <text fg={muted}>{planText()}</text>
