@@ -48,7 +48,12 @@ function stripTypes(code) {
   }
   if (close < 0) return code
   const params = code.slice(open + 1, close).replace(/:\s*[^,)]+/g, "")
-  const rest = code.slice(close + 1).replace(/^\s*:\s*[\w$<>\[\]| .]+\s*\{/, " {")
+  const rest = code
+    .slice(close + 1)
+    .replace(/^\s*:\s*[\w$<>\[\]| .]+\s*\{/, " {")
+    // Local declarations keep their annotation (`const line: Line = []`), which
+    // the parameter strip above does not reach.
+    .replace(/\b(const|let|var)\s+([\w$]+)\s*:\s*[^=\n]+(?==)/g, "$1 $2 ")
   return `${code.slice(0, open + 1)}${params})${rest}`
 }
 
@@ -173,6 +178,166 @@ test("provider: sem modelo nas mensagens usa o fallback", () => {
   assert.equal(usageProvider([], "claude-agent"), "claude-agent")
   assert.equal(usageProvider([{ type: "assistant" }, { type: "user" }], "opencode-go"), "opencode-go")
   assert.equal(usageProvider([reply("claude-agent")], null), "claude-agent")
+})
+
+// Rodapé do popup: modelo, idade do snapshot e, quando a última chamada veio
+// depois dele, as duas idades (só algumas respostas trazem o rate limit).
+const PANEL = readFileSync(join(here, "..", "claude-usage-panel.tsx"), "utf8")
+const { footerText } = new Function(
+  [
+    stripTypes(extractFunction("ago", SCRIPTS)),
+    stripTypes(extractFunction("capitalize", PANEL)),
+    stripTypes(extractFunction("footerText", PANEL)),
+    "return { footerText }",
+  ].join("\n"),
+)()
+const T = 1_700_000_000_000
+const withSnap = (extra = {}) => ({ snapshot: { time: T, model: "opus", windows: {} }, ...extra })
+
+// Barra: a linha não pode ter segmento vazio (o renderer reserva uma célula e
+// empurra a barra uma coluna para a direita, cortando a última).
+const { barSegments } = new Function(
+  [stripTypes(extractFunction("bar", PANEL)), stripTypes(extractFunction("barSegments", PANEL)), "return { barSegments }"].join(
+    "\n",
+  ),
+)()
+
+test("barra: 0% e 100% viram um segmento só, com a largura cheia", () => {
+  for (const [pct, role] of [
+    [0, "empty"],
+    [100, "fill"],
+  ]) {
+    const line = barSegments(pct, 54)
+    assert.equal(line.length, 1)
+    assert.equal(line[0].role, role)
+    assert.equal([...line[0].t].length, 54)
+  }
+})
+
+test("barra: preenchimento parcial usa dois segmentos e fecha em 54", () => {
+  const line = barSegments(34, 54)
+  assert.deepEqual(
+    line.map((s) => [s.role, [...s.t].length]),
+    [
+      ["fill", 18],
+      ["empty", 36],
+    ],
+  )
+})
+
+test("rodapé: modelo e idade do snapshot", () => {
+  assert.equal(footerText(withSnap(), T + 7_000), "Opus · 7s ago")
+})
+
+test("rodapé: chamada depois do snapshot mostra as duas idades", () => {
+  const data = withSnap({ lastCall: { time: T + 43_000 } })
+  assert.equal(footerText(data, T + 50_000), "Opus · call 7s · snap 50s")
+})
+
+test("rodapé: diferença de até 2s não repete a idade", () => {
+  const data = withSnap({ lastCall: { time: T + 2_000 } })
+  assert.equal(footerText(data, T + 10_000), "Opus · 10s ago")
+})
+
+test("rodapé: sem snapshot ou com erro do banco", () => {
+  assert.equal(footerText({}, T), "no claude-agent snapshot yet")
+  assert.equal(footerText({ snapshot: { error: "locked" } }, T), "local database error: locked")
+})
+
+// Limite estourado: o provider recusa o pedido com erro em vez de mandar as
+// janelas, então o snapshot fica no 99%. O erro prova que a janela encheu.
+const { limitWindowFromMessage, exhaustedSnapshot } = new Function(
+  [
+    stripTypes(extractFunction("limitWindowFromMessage", SCRIPTS)),
+    stripTypes(extractFunction("exhaustedSnapshot", SCRIPTS)),
+    "return { limitWindowFromMessage, exhaustedSnapshot }",
+  ].join("\n"),
+)()
+const { applyClaudeLimit } = new Function(
+  stripTypes(extractFunction("applyClaudeLimit")) + "\nreturn { applyClaudeLimit }",
+)()
+
+const limitMsg = (text) => ({ time: T, finish: "error", error: { type: "provider.unknown", message: text } })
+
+test("limite: o texto do erro aponta a janela", () => {
+  assert.equal(
+    limitWindowFromMessage(limitMsg("You've hit your weekly limit · resets 1am (America/Sao_Paulo)")),
+    "seven_day",
+  )
+  assert.equal(limitWindowFromMessage(limitMsg("You've hit your 5-hour limit · resets 8:10pm")), "five_hour")
+  assert.equal(limitWindowFromMessage(limitMsg("You've hit your five-hour limit")), "five_hour")
+  assert.equal(limitWindowFromMessage(limitMsg("You've hit your usage limit")), "any")
+  assert.equal(limitWindowFromMessage(limitMsg("Step interrupted")), null)
+  assert.equal(limitWindowFromMessage(null), null)
+})
+
+test("limite: erro sobe a janela cheia para 100 sem mexer no snapshot", () => {
+  const snapshot = {
+    time: T,
+    windows: {
+      five_hour: { utilization: 0.66, resetsAt: (T + 3_600_000) / 1000 },
+      seven_day: { utilization: 0.99, resetsAt: (T + 86_400_000) / 1000 },
+    },
+  }
+  const out = exhaustedSnapshot(snapshot, "seven_day", T)
+  assert.equal(out.windows.seven_day.utilization, 1)
+  assert.equal(out.windows.seven_day.status, "rejected")
+  assert.equal(out.windows.five_hour.utilization, 0.66)
+  assert.equal(snapshot.windows.seven_day.utilization, 0.99)
+})
+
+test("limite: bump vale até o reset e não inventa janela", () => {
+  const snapshot = {
+    time: T,
+    windows: {
+      five_hour: { utilization: 0.5, resetsAt: (T + 3_600_000) / 1000 },
+      seven_day: { utilization: 0.99, resetsAt: (T + 86_400_000) / 1000 },
+    },
+  }
+  assert.equal(exhaustedSnapshot(snapshot, "seven_day", T + 86_400_000).windows.seven_day.utilization, 0.99)
+  assert.equal(exhaustedSnapshot(snapshot, "seven_day", T + 1_000).windows.seven_day.utilization, 1)
+  assert.equal(exhaustedSnapshot(snapshot, "unknown_window", T), snapshot)
+  assert.equal(exhaustedSnapshot({ error: "locked" }, "seven_day", T).error, "locked")
+})
+
+test("limite: texto genérico usa a janela mais cheia", () => {
+  const snapshot = {
+    time: T,
+    windows: {
+      five_hour: { utilization: 0.2, resetsAt: (T + 3_600_000) / 1000 },
+      seven_day: { utilization: 0.99, resetsAt: (T + 86_400_000) / 1000 },
+    },
+  }
+  const out = exhaustedSnapshot(snapshot, "any", T)
+  assert.equal(out.windows.seven_day.utilization, 1)
+  assert.equal(out.windows.five_hour.utilization, 0.2)
+})
+
+const usageWith = () => ({
+  percent: 99,
+  resetsAt: Date.now() + 86_400_000,
+  window: "seven_day",
+  observedAt: T,
+  windows: [
+    { name: "five_hour", percent: 66, resetsAt: Date.now() + 3_600_000, status: "allowed" },
+    { name: "seven_day", percent: 99, resetsAt: Date.now() + 86_400_000, status: "allowed_warning" },
+  ],
+})
+
+test("rodapé: recusa do plano sobe a janela para 100", () => {
+  const out = applyClaudeLimit(usageWith(), { window: "seven_day", at: T + 1_000 })
+  assert.equal(out.percent, 100)
+  assert.equal(out.window, "seven_day")
+  assert.equal(out.windows.find((w) => w.name === "seven_day").percent, 100)
+  assert.equal(out.windows.find((w) => w.name === "five_hour").percent, 66)
+})
+
+test("rodapé: recusa antiga (snapshot mais novo) e reset passado não sobem", () => {
+  const usage = usageWith()
+  assert.equal(applyClaudeLimit(usage, { window: "seven_day", at: T - 60_000 }), usage)
+  const expired = { ...usage, windows: usage.windows.map((w) => ({ ...w, resetsAt: Date.now() - 1 })) }
+  assert.equal(applyClaudeLimit(expired, { window: "any", at: T + 1_000 }), expired)
+  assert.equal(applyClaudeLimit(usage, null), usage)
 })
 
 // Estimativa sob a janela semanal (forecastWindow).

@@ -34,7 +34,7 @@ The "how much of my plan did I burn?" number lives on the website, and the defau
 
 ## Claude subscription (`claude-agent`)
 
-When the session's model comes from the **Claude Agent** provider, the session cost is replaced by the subscription windows, read from the response itself. No key is needed: the rate limit arrives with every response and OpenCode stores it in the message as `native.rateLimit`.
+When the session's model comes from the **Claude Agent** provider, the session cost is replaced by the subscription windows, read from the response itself. No key is needed: when a response carries the rate limit headers, OpenCode stores them in the message as `native.rateLimit`, and that stored value is what the bar shows.
 
 - `unifiedWindows.five_hour` and `unifiedWindows.seven_day`, each with `utilization` (0 to 1) and `resetsAt`
 - The right side of the bar shows both windows: `5h 74% · 7d 44%`
@@ -43,6 +43,8 @@ When the session's model comes from the **Claude Agent** provider, the session c
 - `percentBias` is not applied here: it compensates only the Go rounding
 
 The value is a snapshot of the last Claude Agent response, not a poll. If you stop sending messages it stops moving until the next one. Session cost stays `0` because the subscription covers those requests, and there is no monthly dollar cap: Claude Pro limits are the 5h and 7d windows.
+
+When the plan is spent the provider stops answering and returns an error instead of a snapshot (`You've hit your weekly limit · resets 1am`, or the 5-hour variant). That error is proof the window is full, so the plugin marks the named window at 100% used until its reset, in both the footer and the dialog, instead of freezing at the last good percentage (usually 99%). A generic "usage limit" message bumps whichever window is fullest.
 
 The footer picks the provider from the session's own message stream: the newest `model-switched` message wins over the last reply (a fresh switch has no reply yet), then the model that produced the last reply, then the prompt/session model. This keeps a model switch after `/compact` from leaving the footer on the previous provider. When the message store no longer carries `native.rateLimit` (for example after the host reloads the session), the footer falls back to the newest snapshot in the local database, the same source `/claude-usage` reads.
 
@@ -83,7 +85,7 @@ Under the weekly bar, on its own row after a blank row, there is a projection fr
 
 The 5-hour window gets no projection on purpose; it turns over too fast for the estimate to say anything useful. The same line goes into the `copy usage` summary.
 
-The limits come from the newest `claude-agent` response stored in OpenCode's local database (`native.rateLimit.unifiedWindows`); the dialog reads the plan name from `~/.claude/.credentials.json` (only `subscriptionType`, never the token). No network call. Colors come from the active theme (`text.base`, `text.muted`, `text.feedback.*`, `hue.gray`, `background.raised.*`), with plain hex only as a fallback when a token is missing. The host owns the frame, backdrop and sizing (`ctx.ui.dialog.show` with `medium`); the plugin owns the header (plan name plus the `esc` hint), the body block (`background.raised.high`, bleeding to the frame edges) and the footer with the model/snapshot on the left and the `left`/`used` and `copy usage` controls on the right. `x` or `esc` closes it.
+The limits come from the newest `claude-agent` response stored in OpenCode's local database (`native.rateLimit.unifiedWindows`); the dialog reads the plan name from `~/.claude/.credentials.json` (only `subscriptionType`, never the token). No network call. Colors come from the active theme (`text.base`, `text.muted`, `text.feedback.*`, `hue.gray`, `background.raised.*`), with plain hex only as a fallback when a token is missing. The host owns the frame, backdrop and sizing (`ctx.ui.dialog.show` with `medium`); the plugin owns the header (plan name plus the `esc` hint), the body block (`background.raised.high`, bleeding to the frame edges) and the footer with the model on the left (plus `call` and `snap` ages when the last response did not carry rate limit headers) and the `left`/`used` and `copy usage` controls on the right. `x` or `esc` closes it.
 
 ## Quick start
 

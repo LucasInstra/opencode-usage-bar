@@ -92,6 +92,17 @@ export function bar(pct: number, width: number) {
   return { filled: "█".repeat(filled), empty: "░".repeat(width - filled) }
 }
 
+// The bar line as segments. Empty segments are dropped: an empty `<text>` still
+// takes a cell in the renderer, which shifted the whole bar one column right
+// (and clipped its last cell) whenever the fill was 0% or 100%.
+export function barSegments(pct: number, width: number): Line {
+  const b = bar(pct, width)
+  const line: Line = []
+  if (b.filled) line.push({ t: b.filled, role: "fill" })
+  if (b.empty) line.push({ t: b.empty, role: "empty" })
+  return line
+}
+
 function pctRole(pct: number): Role {
   if (pct >= 90) return "danger"
   if (pct >= 75) return "warn"
@@ -152,11 +163,21 @@ function capitalize(text: string): string {
   return text.charAt(0).toUpperCase() + text.slice(1)
 }
 
+// Footer: model, when the windows were last reported, and (when the provider
+// answered again after that) when the last call happened. Only some responses
+// carry the rate limit payload, so the newest call is usually newer than the
+// snapshot behind the percentages.
 export function footerText(data: any, now: number): string {
   const snapshot = data?.snapshot
   if (!snapshot) return "no claude-agent snapshot yet"
   if (snapshot.error) return `local database error: ${snapshot.error}`
-  return `${capitalize(snapshot.model ?? "model?")} · ${ago(snapshot.time, now)} ago`
+  const model = capitalize(snapshot.model ?? "model?")
+  const snap = ago(snapshot.time, now)
+  const call = data?.lastCall
+  if (call && typeof call.time === "number" && call.time > snapshot.time + 2_000) {
+    return `${model} · call ${ago(call.time, now)} · snap ${snap}`
+  }
+  return `${model} · ${snap} ago`
 }
 
 // Reset line shared by the popup body and the copied summary.
@@ -229,11 +250,7 @@ export function buildLines(data: any, now: number, width = CONTENT_WIDTH, mode: 
       // threshold color, since it is the window that turns over fastest.
       { t: right, role: forecast ? forecast.tone : w.key === "seven_day" ? "text" : pctRole(used) },
     ])
-    const b = bar(value, W)
-    lines.push([
-      { t: b.filled, role: "fill" },
-      { t: b.empty, role: "empty" },
-    ])
+    lines.push(barSegments(value, W))
     // A blank row keeps the forecast apart from the bar.
     if (forecast) {
       lines.push([])

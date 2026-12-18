@@ -96,6 +96,81 @@ export function readLatestSnapshot(path = DB_PATH) {
   }
 }
 
+// Newest claude-agent response, whether or not it carried the rate limit
+// payload. A call that returns no headers still happened (and still burned the
+// plan), so the popup shows it apart from the snapshot time.
+export function readLastCall(path = DB_PATH) {
+  let db
+  try {
+    db = new Database(path, { readonly: true })
+    const row = db
+      .query(
+        `select session_id, time_created, data
+         from session_message
+         where type = 'assistant'
+           and json_extract(data, '$.model.providerID') = 'claude-agent'
+         order by time_created desc
+         limit 1`,
+      )
+      .get()
+    if (!row) return null
+    const data = JSON.parse(row.data)
+    return {
+      sessionID: row.session_id,
+      time: row.time_created,
+      model: data?.model?.id ?? null,
+      finish: data?.finish ?? null,
+      error: data?.error?.message ?? null,
+    }
+  } catch (err) {
+    return { error: err instanceof Error ? err.message : String(err) }
+  } finally {
+    try {
+      db?.close()
+    } catch {}
+  }
+}
+
+// The provider refuses a request once the plan is spent and answers with an
+// error instead of a snapshot: "You've hit your weekly limit · resets 1am" or
+// "You've hit your 5-hour limit · resets 8:10pm". Maps that text to the window
+// it closes, or "any" when the message does not name one.
+export function limitWindowFromMessage(message) {
+  const error = message?.error
+  const text = typeof error === "string" ? error : error?.message
+  if (typeof text !== "string" || !text) return null
+  if (/weekly limit/i.test(text)) return "seven_day"
+  if (/(5|five)[- ]hour limit/i.test(text)) return "five_hour"
+  if (/hit your (usage )?limit/i.test(text)) return "any"
+  return null
+}
+
+// A refused request proves the window is full even when the newest snapshot
+// still reports 99%. Returns a copy with that window at 100% used; the original
+// object is left alone and the bump expires by itself after the reset.
+export function exhaustedSnapshot(snapshot, key, now = Date.now()) {
+  if (!snapshot || snapshot.error || !key) return snapshot
+  const windows = snapshot.windows ?? {}
+  let target = key
+  if (target === "any") {
+    target = null
+    let top = -1
+    for (const [name, win] of Object.entries(windows)) {
+      const used = Number(win?.utilization)
+      if (Number.isFinite(used) && used > top) {
+        top = used
+        target = name
+      }
+    }
+  }
+  const win = target ? windows[target] : null
+  if (!win || typeof win.utilization !== "number" || win.utilization >= 1) return snapshot
+  const rawReset = Number(win.resetsAt)
+  const resetsAt = Number.isFinite(rawReset) ? (rawReset < 1e12 ? rawReset * 1000 : rawReset) : null
+  if (resetsAt !== null && now >= resetsAt) return snapshot
+  return { ...snapshot, windows: { ...windows, [target]: { ...win, utilization: 1, status: "rejected" } } }
+}
+
 export function readDailyUsage(days = 7, path = DB_PATH) {
   const today = new Date()
   today.setHours(0, 0, 0, 0)
@@ -253,9 +328,14 @@ export function forecastWindow(w, snapshotTime, now = Date.now()) {
 
 export function readClaudeUsage(options = {}) {
   const { days = 7, daily = true } = options
-  const snapshot = readLatestSnapshot()
+  const raw = readLatestSnapshot()
+  const lastCall = raw && !raw.error ? readLastCall() : null
+  const limitWindow = limitWindowFromMessage(lastCall)
+  const snapshot = exhaustedSnapshot(raw, limitWindow)
   return {
     snapshot,
+    lastCall,
+    limit: limitWindow && lastCall?.time ? { window: limitWindow, at: lastCall.time } : null,
     windows: snapshot && !snapshot.error ? computeWindows(snapshot) : [],
     daily: daily ? readDailyUsage(days) : [],
     plan: readPlanName(),

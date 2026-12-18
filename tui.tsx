@@ -812,6 +812,36 @@ function claudeWindowLabel(name: string): string {
   return name
 }
 
+// Newest failed response in the list. A plan-limit refusal arrives as an error
+// with no rate limit payload, so it never moves the snapshot key.
+function lastErrorAt(msgs: any[]): number {
+  let at = 0
+  for (const msg of msgs ?? []) {
+    if (msg?.finish !== "error") continue
+    const t = msg?.time
+    const time = typeof t === "number" ? t : Number(t?.created ?? 0)
+    if (time > at) at = time
+  }
+  return at
+}
+
+// A refused request is proof the window is spent, but the newest snapshot still
+// carries the percentage from before the refusal (99%). Bump that window to 100
+// so the footer stops claiming there is allowance left, until the reset passes.
+function applyClaudeLimit(usage: ClaudeUsage | null, limit: any): ClaudeUsage | null {
+  if (!usage || !limit?.window || !usage.windows?.length) return usage
+  if (typeof limit.at === "number" && limit.at < usage.observedAt) return usage
+  const target =
+    limit.window === "any"
+      ? usage.windows.reduce((a, b) => (b.percent > a.percent ? b : a), usage.windows[0])
+      : usage.windows.find((w) => w.name === limit.window)
+  if (!target || target.percent >= 100) return usage
+  if (typeof target.resetsAt === "number" && Date.now() >= target.resetsAt) return usage
+  const windows = usage.windows.map((w) => (w === target ? { ...w, percent: 100 } : w))
+  const top = windows.reduce((a, b) => (b.percent > a.percent ? b : a), windows[0])
+  return { ...usage, windows, percent: top.percent, window: top.name, resetsAt: top.resetsAt }
+}
+
 // Provider that owns the footer's usage display. The newest model switch wins
 // over the last reply (a fresh switch has no reply yet), then the model that
 // produced the last reply, then the caller's fallback (prompt/session model).
@@ -1174,31 +1204,46 @@ function UsageBar(props: { context: any; sessionID: string; part: "plan" | "rest
     return usageProvider(liveMessages(), model()?.providerID ?? session()?.model?.providerID ?? null)
   }
 
-  let dbClaude: ClaudeUsage | null = null
+  let dbClaude: { usage: ClaudeUsage | null; limit: { window: string; at: number } | null } = {
+    usage: null,
+    limit: null,
+  }
   let dbClaudeAt = 0
 
-  function claudeSnapshot(): ClaudeUsage | null {
-    const inMemory = claudeUsageFromMessages([...allMessages(), ...liveMessages()])
-    if (inMemory) return inMemory
-    // After `/compact` the host reloads the session and the provider payload
-    // (`native.rateLimit`) may be missing from the store. Fall back to the newest
-    // snapshot in the local database, the same source `/claude-usage` reads.
+  // The local database is the only place that knows a request was refused for
+  // the plan limit: the error carries no `native.rateLimit`, so the message
+  // store alone keeps reporting the last good percentage. Read once, cached,
+  // and used both as the fallback snapshot and as the "limit reached" proof.
+  function dbClaudeSnapshot() {
     const now = Date.now()
     if (now - dbClaudeAt < 15_000) return dbClaude
     dbClaudeAt = now
     try {
-      const snapshot = readClaudeUsage({ daily: false })?.snapshot
+      const read = readClaudeUsage({ daily: false })
+      const snapshot = read?.snapshot
       if (!snapshot || snapshot.error || typeof snapshot.time !== "number") {
-        dbClaude = null
-        return null
+        dbClaude = { usage: null, limit: null }
+        return dbClaude
       }
-      dbClaude = claudeUsageFromMessages([
-        { type: "assistant", time: snapshot.time, native: { rateLimit: { unifiedWindows: snapshot.windows } } },
-      ])
+      dbClaude = {
+        usage: claudeUsageFromMessages([
+          { type: "assistant", time: snapshot.time, native: { rateLimit: { unifiedWindows: snapshot.windows } } },
+        ]),
+        limit: read?.limit ?? null,
+      }
     } catch {
-      dbClaude = null
+      dbClaude = { usage: null, limit: null }
     }
     return dbClaude
+  }
+
+  function claudeSnapshot(): ClaudeUsage | null {
+    const db = dbClaudeSnapshot()
+    // After `/compact` the host reloads the session and the provider payload
+    // (`native.rateLimit`) may be missing from the store; the database read
+    // covers that case and the limit bump.
+    const usage = claudeUsageFromMessages([...allMessages(), ...liveMessages()]) ?? db.usage
+    return applyClaudeLimit(usage, db.limit)
   }
 
   // Varre as mensagens visíveis e devolve o custo já precificado passo a passo,
@@ -1523,9 +1568,15 @@ function UsageBar(props: { context: any; sessionID: string; part: "plan" | "rest
   // it right away instead of waiting for the refresh timer. Synchronous, so it
   // never collides with a refresh in flight.
   const liveClaudeKey = createMemo(() => {
-    const usage = claudeUsageFromMessages(liveMessages())
-    if (!usage) return ""
-    return `${usage.observedAt}|${usage.windows.map((w) => `${w.name}:${w.percent}:${w.resetsAt}`).join(",")}`
+    const msgs = liveMessages()
+    const usage = claudeUsageFromMessages(msgs)
+    // A plan-limit refusal arrives as an error with no payload, so it does not
+    // move the snapshot key; including it refreshes the footer when the limit
+    // is hit instead of waiting for the next timer tick.
+    const errors = lastErrorAt(msgs)
+    const tail = errors ? `|err:${errors}` : ""
+    if (!usage) return tail ? `err:${errors}` : ""
+    return `${usage.observedAt}|${usage.windows.map((w) => `${w.name}:${w.percent}:${w.resetsAt}`).join(",")}${tail}`
   })
 
   // Who owns the footer can change without a session/folder change (model switch,
@@ -1855,7 +1906,15 @@ function UsageBar(props: { context: any; sessionID: string; part: "plan" | "rest
   const claudeSlotText = createMemo(() => {
     const c = claude()
     if (!c || c.windows.length === 0) return null
-    return c.windows.map((w: any) => `${claudeWindowLabel(w.name)} ${w.percent}%`).join(" · ")
+    const at = now()
+    return c.windows
+      .map((w: any) => {
+        // A window that already reset reads 0% even before the next response
+        // replaces the snapshot, the same rule the dialog applies.
+        const expired = typeof w.resetsAt === "number" && w.resetsAt <= at
+        return `${claudeWindowLabel(w.name)} ${expired ? 0 : w.percent}%`
+      })
+      .join(" · ")
   })
 
   const costText = createMemo(() => {
